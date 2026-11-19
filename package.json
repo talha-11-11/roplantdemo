@@ -1,0 +1,9 @@
+{
+  "name": "ro-plant-demo",
+  "version": "1.0.0",
+  "description": "RO Plant Demo - RO plant manufacturing, inventory, distributors, dispatch and accounts (demo by PokitBio)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "express": "^4.21.2", "pg": "^8.13.1" }
+}

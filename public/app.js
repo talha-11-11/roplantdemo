@@ -1,0 +1,569 @@
+// RO Plant Demo — frontend (vanilla JS, no build step)
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const rs = n => 'Rs ' + Math.round(Number(n) || 0).toLocaleString('en-PK');
+const nf = (n, d = 0) => (Number(n) || 0).toLocaleString('en-PK', { maximumFractionDigits: d });
+const dt = d => d ? new Date(String(d).length === 10 ? d + 'T00:00:00' : d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }) : '';
+const tm = d => d ? new Date(d).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : '';
+const ago = d => { if (!d) return 'never'; const s = (Date.now() - new Date(d)) / 1000; return s < 90 ? 'just now' : s < 3600 ? Math.round(s / 60) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' d ago'; };
+const waNum = p => { let d = String(p || '').replace(/\D/g, ''); if (d.startsWith('0')) d = '92' + d.slice(1); return d; };
+const wa = (phone, text) => `https://wa.me/${waNum(phone)}?text=${encodeURIComponent(text)}`;
+const PB_WA = '923396886174';
+
+let ME = null, timer = null;
+async function api(path, opts = {}) {
+  const r = await fetch('/api' + path, { method: opts.method || (opts.body ? 'POST' : 'GET'), headers: { 'Content-Type': 'application/json' }, body: opts.body ? JSON.stringify(opts.body) : undefined, credentials: 'same-origin' });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== '/login') { ME = null; renderLogin(); throw new Error('Please log in'); }
+  if (!r.ok) throw new Error(j.error || 'Something went wrong');
+  return j;
+}
+function toast(msg, err) { const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (err ? ' err' : ''); clearTimeout(t._h); t._h = setTimeout(() => t.className = 'toast hidden', err ? 5000 : 2600); }
+function modal(html) { $('#modal-body').innerHTML = html; $('#modal').classList.remove('hidden'); const f = $('#modal-body input,#modal-body select'); if (f) setTimeout(() => f.focus(), 50); }
+function closeModal() { $('#modal').classList.add('hidden'); }
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+const formData = f => Object.fromEntries(new FormData(f).entries());
+// submit helper: form with data-action -> handler
+function bindForm(sel, fn) {
+  const f = $(sel); if (!f) return;
+  f.addEventListener('submit', async e => {
+    e.preventDefault(); const btn = f.querySelector('button[type=submit]'); if (btn) btn.disabled = true;
+    try { await fn(formData(f), f); } catch (err) { toast(err.message, true); } finally { if (btn) btn.disabled = false; }
+  });
+}
+const has = p => ME && ME.perms.includes(p);
+const prodName = id => ME.products.find(p => p.id === +id)?.name || '';
+const opt = (list, sel, label = x => x.name) => list.map(x => `<option value="${x.id}" ${+sel === x.id ? 'selected' : ''}>${esc(label(x))}</option>`).join('');
+
+// ---------- login ----------
+function renderLogin() {
+  clearInterval(timer);
+  const demo = [['admin', 'admin123', 'Owner / Admin'], ['production', 'prod123', 'Production'], ['store', 'store123', 'Store & Dispatch'], ['sales', 'sales123', 'Order Desk'], ['accounts', 'acc123', 'Accountant'], ['distributor', 'dist123', 'Distributor app']];
+  $('#app').innerHTML = `<div class="login"><div class="card">
+    <div class="brand" style="color:var(--ink);padding:0 0 14px"><div class="drop">💧</div><div><b>RO Plant Demo</b><small style="color:var(--mut)">RO plant • production → stock → distributors → accounts</small></div></div>
+    <form id="lf"><label class="f"><span>Username</span><input name="username" autocomplete="username" required></label>
+    <label class="f"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn p" type="submit" style="width:100%;justify-content:center">Log in</button></form>
+    <div class="small mut" style="margin-top:16px">Demo logins (tap to try each role):</div>
+    <div class="demo-logins">${demo.map(d => `<button class="btn" data-u="${d[0]}" data-p="${d[1]}"><b>${d[2]}</b><br><span class="mut">${d[0]} / ${d[1]}</span></button>`).join('')}</div>
+    <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line);text-align:center" class="small mut">Powered by <b style="color:#004AAD">Pokit</b><b style="color:#FF7878">Bio</b> · WhatsApp <a href="https://wa.me/${PB_WA}" target="_blank">+92 339 6886174</a></div>
+  </div></div>`;
+  const go = async (username, password) => { try { await api('/login', { body: { username, password } }); await boot(); } catch (e) { toast(e.message, true); } };
+  bindForm('#lf', d => go(d.username, d.password));
+  document.querySelectorAll('.demo-logins button').forEach(b => b.onclick = () => go(b.dataset.u, b.dataset.p));
+}
+
+// ---------- shell ----------
+const NAV = [
+  ['dashboard', '📊', 'Dashboard', () => !has('portal')],
+  ['monitor', '📡', 'Production Monitor', () => has('sensors') || has('production') || has('production.view')],
+  ['production', '🏭', 'Production', () => has('production') || has('production.view')],
+  ['inventory', '📦', 'Inventory', () => has('inventory.view') || has('inventory')],
+  ['orders', '🧾', 'Orders & Dispatch', () => (has('orders.view') || has('orders') || has('dispatch')) && !has('portal')],
+  ['distributors', '🚚', 'Distributors', () => has('distributors')],
+  ['accounts', '💰', 'Accounts', () => has('accounts')],
+  ['reports', '📈', 'Reports', () => has('reports')],
+  ['settings', '⚙️', 'Settings', () => has('admin')],
+  ['portal', '🏠', 'My Account', () => has('portal')],
+  ['neworder', '➕', 'Place Order', () => has('portal')],
+  ['myorders', '🧾', 'My Orders', () => has('portal')],
+];
+const ROLE_NAME = { superadmin: 'Super admin (PokitBio)', admin: 'Owner / Admin', production: 'Production', store: 'Store & Dispatch', sales: 'Order Desk', accounts: 'Accountant', distributor: 'Distributor' };
+function shell() {
+  const navs = NAV.filter(n => n[3]());
+  $('#app').innerHTML = `<div class="shell"><aside class="side" id="side">
+    <div class="brand"><div class="drop">💧</div><div><b>${esc(ME.settings.company || 'RO Plant Demo')}</b><small>Production · Stock · Distributors</small></div></div>
+    <nav class="nav">${navs.map(n => `<a href="#/${n[0]}" data-r="${n[0]}"><span class="ic">${n[1]}</span>${n[2]}</a>`).join('')}</nav>
+    <div class="who"><b>${esc(ME.user.name)}</b>${ROLE_NAME[ME.user.role] || ME.user.role}<div style="margin-top:8px"><a href="#" id="lo" style="color:#93c5fd">Log out</a></div>
+    <div class="pb">Powered by <b style="color:#fff">PokitBio</b><br>WhatsApp +92 339 6886174</div></div></aside>
+    <main class="main" id="main"></main></div><div class="backdrop hidden" id="bd" onclick="toggleMenu(false)"></div>`;
+  $('#lo').onclick = async e => { e.preventDefault(); await api('/logout', { body: {} }).catch(() => {}); ME = null; renderLogin(); };
+}
+window.toggleMenu = on => { $('#side')?.classList.toggle('open', on); $('#bd')?.classList.toggle('hidden', !on); };
+function page(title, sub, actions = '') {
+  return `<div class="top"><div class="row"><button class="btn burger" onclick="toggleMenu(true)">☰</button><div><h1>${title}</h1>${sub ? `<div class="sub">${sub}</div>` : ''}</div></div><div class="row">${actions}</div></div>`;
+}
+async function route() {
+  if (!ME) return;
+  clearInterval(timer);
+  const [r, arg] = (location.hash.replace(/^#\//, '') || '').split('/');
+  const allowed = NAV.filter(n => n[3]()).map(n => n[0]);
+  const name = allowed.includes(r) || (r === 'distributor' && has('distributors')) ? r : allowed[0];
+  document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.r === name || (name === 'distributor' && a.dataset.r === 'distributors')));
+  toggleMenu(false);
+  const main = $('#main'); main.innerHTML = '<div class="mut">Loading…</div>';
+  try { await PAGES[name](main, arg); } catch (e) { if (e.message !== 'Please log in') main.innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; }
+}
+window.addEventListener('hashchange', route);
+
+// ---------- charts ----------
+function barChart(data, series, h = 170) {
+  const W = 640, pad = 34, max = Math.max(1, ...data.flatMap(d => series.map(s => d[s.k] || 0)));
+  const bw = (W - pad) / data.length, n = series.length, w = Math.max(3, bw / n - 3);
+  let g = '';
+  for (let i = 0; i <= 4; i++) { const y = 10 + (h - 30) * i / 4; g += `<line x1="${pad}" x2="${W}" y1="${y}" y2="${y}" stroke="#eef2f7"/><text x="${pad - 4}" y="${y + 4}" font-size="10" text-anchor="end" fill="#94a3b8">${nf(max * (1 - i / 4) / (max > 9999 ? 1000 : 1))}${max > 9999 ? 'k' : ''}</text>`; }
+  data.forEach((d, i) => {
+    series.forEach((s, j) => { const v = d[s.k] || 0, bh = (h - 30) * v / max; g += `<rect x="${pad + i * bw + j * (w + 2) + 2}" y="${h - 20 - bh}" width="${w}" height="${bh}" rx="2" fill="${s.c}"><title>${dt(d.day)} ${s.n}: ${nf(v)}</title></rect>`; });
+    if (data.length <= 16 && (i % 2 === 0 || data.length < 9)) g += `<text x="${pad + i * bw + bw / 2}" y="${h - 6}" font-size="10" text-anchor="middle" fill="#94a3b8">${dt(d.day)}</text>`;
+  });
+  return `<svg class="chart" viewBox="0 0 ${W} ${h}">${g}</svg><div class="legend">${series.map(s => `<span><i style="background:${s.c}"></i>${s.n}</span>`).join('')}</div>`;
+}
+
+// ---------- pages ----------
+const PAGES = {};
+
+PAGES.dashboard = async m => {
+  const d = await api('/dashboard');
+  const alerts = [];
+  d.products.filter(p => p.stock <= p.low).forEach(p => alerts.push(`<b>${esc(p.name)}</b> stock is low: ${nf(p.stock)} ${esc(p.unit)} left`));
+  d.lowMaterials.forEach(x => alerts.push(`Raw material <b>${esc(x.name)}</b> below reorder level (${nf(x.stock, 1)} ${esc(x.unit)})`));
+  d.sensors.filter(s => s.kind === 'flow' && s.variance !== null && Math.abs(s.variance) > 6).forEach(s => alerts.push(s.variance > 0
+    ? `<b>${esc(s.name)}</b> metered ${nf(s.variance, 1)}% more water than logged batches — unlogged production or leakage?`
+    : `<b>${esc(s.name)}</b> metered ${nf(-s.variance, 1)}% less water than logged batches — check batch entries or the meter`));
+  const ord = d.orders;
+  m.innerHTML = page('Dashboard', 'Today · ' + dt(d.today) + ' — from the filling line to the distributor’s shop',
+    `<a class="btn" href="#/monitor">📡 Live meters</a>${has('orders') ? '<a class="btn p" href="#/orders/new">+ New order</a>' : ''}`) +
+    (alerts.length ? `<div class="alert">${alerts.map(a => '⚠️ ' + a).join('<br>')}</div>` : '') +
+    `<div class="grid g4">
+      <div class="card kpi"><div class="l">Sales today</div><div class="v">${rs(d.money.salesToday)}</div><div class="s">Month: ${rs(d.money.salesMonth)}</div></div>
+      <div class="card kpi"><div class="l">Cash received today</div><div class="v green">${rs(d.money.recvToday)}</div><div class="s">Month: ${rs(d.money.recvMonth)}</div></div>
+      <div class="card kpi"><div class="l">Receivable from distributors</div><div class="v red">${rs(d.money.receivable)}</div><div class="s">${nf(d.empties)} empty 19 L cans with distributors</div></div>
+      <div class="card kpi"><div class="l">Orders waiting</div><div class="v">${(ord.pending || 0) + (ord.approved || 0)}</div><div class="s">${ord.pending || 0} to approve · ${ord.approved || 0} to dispatch · ${ord.dispatched || 0} on road</div></div>
+    </div>
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card"><h3>Stock & today’s movement <a class="small" href="#/inventory">Inventory →</a></h3><div class="tw"><table>
+        <tr><th>Product</th><th class="n">Produced</th><th class="n">Dispatched</th><th class="n">In stock</th></tr>
+        ${d.products.map(p => `<tr><td>${esc(p.name)}<div class="small mut">${esc(p.unit)}</div></td><td class="n">${nf(p.produced)}</td><td class="n">${nf(p.dispatched)}</td><td class="n b ${p.stock <= p.low ? 'red' : ''}">${nf(p.stock)}</td></tr>`).join('')}
+      </table></div></div>
+      <div class="card"><h3>Meters vs logged production (today) <a class="small" href="#/monitor">Details →</a></h3>
+        ${d.sensors.map(s => `<div style="margin-bottom:10px"><div class="row" style="justify-content:space-between"><span>${esc(s.name)}</span><span class="small ${s.variance !== null && Math.abs(s.variance) > 6 ? 'red b' : 'mut'}">${s.kind === 'camera' ? nf(s.fills) + ' tank fills' : nf(s.litres) + ' L metered'}${s.variance !== null && s.kind === 'flow' ? ' · ' + (s.variance >= 0 ? '+' : '') + nf(s.variance, 1) + '%' : ''}</span></div>
+        <div class="bar"><i style="width:${s.kind === 'camera' ? Math.min(100, s.fills * 12) : Math.min(100, s.logged_litres ? s.litres / s.logged_litres * 80 : 0)}%;background:${s.variance !== null && Math.abs(s.variance) > 6 ? '#dc2626' : s.kind === 'camera' ? '#38bdf8' : '#0b5cab'}"></i></div></div>`).join('')}
+        <div class="small mut">Bar = metered water vs litres in logged batches. Over 6% gap is flagged.</div></div>
+    </div>
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card"><h3>Production (litres) — last 14 days</h3>${barChart(d.chart, [{ k: 'logged', n: 'Logged batches', c: '#0b5cab' }, { k: 'metered', n: 'Flow meters', c: '#7dd3fc' }])}</div>
+      <div class="card"><h3>Sales (Rs) — last 14 days</h3>${barChart(d.chart, [{ k: 'sales', n: 'Sales', c: '#16a34a' }])}</div>
+    </div>
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card"><h3>Highest balances <a class="small" href="#/distributors">All distributors →</a></h3><table>
+        ${d.top.map(t => `<tr class="click" onclick="location.hash='#/distributor/${t.id}'"><td>${esc(t.name)}<div class="small mut">${esc(t.area)}</div></td><td class="n b">${rs(t.bal)}${t.credit_limit && t.bal > t.credit_limit ? '<div class="pill bad">over limit</div>' : ''}</td></tr>`).join('')}</table></div>
+      <div class="card"><h3>How the plant flows</h3>
+        <div class="flow"><b>RO treatment</b>→<b>Tank (camera counts fills)</b>→<b>Filling lines (flow meters)</b>→<b>Batch logged + QC</b>→<b>Finished stock</b>→<b>Distributor order</b>→<b>Dispatch</b>→<b>Ledger & payment</b></div>
+        <p class="small mut" style="margin-top:12px">Raw material (preforms, caps, labels, shrink) is deducted automatically for every batch using each product’s recipe. Dispatch reduces finished stock, adds the bill to the distributor’s ledger, and tracks returnable 19 L cans.</p>
+        <div class="grid g3 small" style="margin-top:8px"><div><div class="mut">Expenses today</div><b>${rs(d.money.expToday)}</b></div><div><div class="mut">Expenses month</div><b>${rs(d.money.expMonth)}</b></div><div><div class="mut">On the road</div><b>${ord.dispatched || 0} orders</b></div></div></div>
+    </div>`;
+};
+
+PAGES.monitor = async (m, arg) => {
+  const day = arg || ME.today;
+  const load = async () => {
+    const d = await api('/sensors?day=' + day);
+    const tank = d.summary.find(s => s.kind === 'camera');
+    const flows = d.summary.filter(s => s.kind === 'flow');
+    const metered = flows.reduce((s, x) => s + x.litres, 0), logged = flows.reduce((s, x) => s + x.logged_litres, 0);
+    const lastFill = d.recent.find(r => r.fills > 0);
+    const level = tank ? Math.max(8, Math.min(95, 100 - ((Date.now() - new Date(lastFill?.ts || 0)) / 60000) * 2)) : 0;
+    m.innerHTML = page('Production Monitor', `Automatic production estimate from tank camera + line flow meters · ${dt(day)}`,
+      `<input type="date" value="${day}" style="width:auto" onchange="location.hash='#/monitor/'+this.value">${has('production') || has('sensors') ? '<button class="btn p" id="sim">▶ Simulate meter pulse</button>' : ''}`) +
+      `<div class="alert info">📡 Each filling line has a <b>flow meter</b> and the treated-water tank has a <b>camera / level sensor</b> that counts every fill. Devices send readings to the app over Wi-Fi. The app turns litres into an <b>estimated number of cans/cartons</b> and compares it with what staff logged — so unrecorded production or leakage shows up the same day.</div>
+      <div class="grid g4">
+        <div class="card kpi"><div class="l">Water treated (tank fills)</div><div class="v">${nf(tank?.litres || 0)} L</div><div class="s">${nf(tank?.fills || 0)} fills × ${nf(tank?.capacity_l || 0)} L</div></div>
+        <div class="card kpi"><div class="l">Water packed (flow meters)</div><div class="v">${nf(metered)} L</div><div class="s">Logged in batches: ${nf(logged)} L</div></div>
+        <div class="card kpi"><div class="l">Meter vs logged</div><div class="v ${logged && Math.abs((metered - logged) / logged * 100) > 6 ? 'red' : 'green'}">${logged ? ((metered - logged) / logged * 100 >= 0 ? '+' : '') + nf((metered - logged) / logged * 100, 1) + '%' : '—'}</div><div class="s">Normal spillage: up to 3–4%</div></div>
+        <div class="card kpi"><div class="l">RO / process loss</div><div class="v">${tank?.litres ? nf(Math.max(0, (tank.litres - metered) / tank.litres * 100), 1) + '%' : '—'}</div><div class="s">Treated but not packed</div></div>
+      </div>
+      <div class="grid g2" style="margin-top:14px">
+        ${tank ? `<div class="sensor"><div class="hd"><div><b>${esc(tank.name)}</b><div class="small mut">Camera / level sensor · ${nf(tank.capacity_l)} L tank</div></div><span class="live ${Date.now() - new Date(tank.last) > 3 * 3600e3 ? 'off' : ''}">${Date.now() - new Date(tank.last) > 3 * 3600e3 ? 'idle' : 'LIVE'}</span></div>
+          <div class="row" style="margin-top:12px;gap:18px"><div class="tank"><i style="height:${level}%"></i></div><div><div class="big">${nf(tank.fills)}</div><div class="mut small">fills today · last ${lastFill ? tm(lastFill.ts) : '—'}</div><div class="small" style="margin-top:6px">${nf(tank.litres)} L treated water</div></div></div></div>` : ''}
+        ${flows.map(s => `<div class="sensor"><div class="hd"><div><b>${esc(s.name)}</b><div class="small mut">Flow meter · last reading ${ago(s.last)}</div></div><span class="live ${Date.now() - new Date(s.last) > 3 * 3600e3 ? 'off' : ''}">${Date.now() - new Date(s.last) > 3 * 3600e3 ? 'idle' : 'LIVE'}</span></div>
+          <div class="row" style="margin-top:10px;justify-content:space-between"><div><div class="big">${nf(s.litres)} L</div><div class="small mut">metered · ${nf(s.readings)} readings</div></div>
+          <div style="text-align:right"><div class="small mut">vs logged</div><div class="b ${s.variance !== null && Math.abs(s.variance) > 6 ? 'red' : 'green'}">${s.variance === null ? 'no batch logged' : (s.variance >= 0 ? '+' : '') + nf(s.variance, 1) + '%'}</div></div></div>
+          <table style="margin-top:8px"><tr><th>Product</th><th class="n">Estimated (meter)</th><th class="n">Logged</th></tr>
+          ${s.estimate.map(e => `<tr><td>${esc(e.product)}</td><td class="n b">${nf(e.units)}</td><td class="n">${nf(e.logged)}</td></tr>`).join('')}</table></div>`).join('')}
+      </div>
+      <div class="grid g2" style="margin-top:14px">
+        <div class="card"><h3>Last 14 days — metered vs logged (litres)</h3>${barChart(d.hist, [{ k: 'tank', n: 'Treated (tank)', c: '#cbd5e1' }, { k: 'metered', n: 'Packed (meters)', c: '#7dd3fc' }, { k: 'logged', n: 'Logged batches', c: '#0b5cab' }])}
+          <div class="small" style="margin-top:8px">${d.hist.filter(h => h.variance !== null && Math.abs(h.variance) > 6).map(h => `<span class="pill bad">${dt(h.day)}: +${nf(h.variance, 1)}%</span>`).join(' ') || '<span class="mut">No unusual days.</span>'}</div></div>
+        <div class="card"><h3>Live readings feed</h3><div class="tw" style="max-height:330px;overflow:auto"><table><tr><th>Time</th><th>Device</th><th class="n">Reading</th></tr>
+          ${d.recent.map(r => `<tr><td>${tm(r.ts)}</td><td>${esc(r.name)}${r.source === 'simulated' ? ' <span class="pill">sim</span>' : ''}</td><td class="n">${r.fills ? r.fills + ' fill' : nf(r.litres, 1) + ' L'}</td></tr>`).join('') || '<tr><td colspan=3 class="mut">No readings yet</td></tr>'}</table></div></div>
+      </div>
+      ${d.keys.length ? `<div class="card" style="margin-top:14px"><h3>Connect a real meter or camera</h3>
+        <p class="small mut">Any Wi-Fi device (ESP32 + YF-S201 / industrial pulse flow meter, ultrasonic level sensor, or an IP camera running a fill-counter) sends one small message per reading:</p>
+        <pre>POST ${location.origin}/api/iot/&lt;device key&gt;
+{"litres": 18.9}      ← flow meter
+{"fills": 1}          ← tank camera / level sensor</pre>
+        <div class="small">Device keys: ${d.keys.map(k => `<code>${esc(k.api_key)}</code>`).join(' ')}</div></div>` : ''}`;
+    const sim = $('#sim'); if (sim) sim.onclick = async () => { sim.disabled = true; try { const r = await api('/sensors/simulate', { body: {} }); toast('Received ' + r.out.length + ' readings'); await load(); } catch (e) { toast(e.message, true); } };
+  };
+  await load();
+  if (day === ME.today) timer = setInterval(() => { if (location.hash.startsWith('#/monitor') && $('#modal').classList.contains('hidden')) load().catch(() => {}); }, 15000);
+};
+
+PAGES.production = async m => {
+  const d = await api('/production');
+  m.innerHTML = page('Production', `Batches logged ${dt(d.from)} – ${dt(d.to)}`, has('production') ? '<button class="btn p" id="nb">+ Log batch</button>' : '') +
+    `<div class="grid g4">${d.totals.map(t => `<div class="card kpi"><div class="l">${esc(t.name)}</div><div class="v">${nf(t.qty)}</div><div class="s">${esc(t.unit)} · ${nf(t.litres)} L (7 days)</div></div>`).join('')}</div>
+    <div class="card" style="margin-top:14px"><h3>Batch register</h3><div class="tw"><table>
+    <tr><th>Date</th><th>Batch</th><th>Product</th><th class="n">Qty</th><th class="n">TDS</th><th class="n">pH</th><th>Operator</th></tr>
+    ${d.rows.map(r => `<tr><td>${dt(r.day)}</td><td><code>${esc(r.batch_no)}</code></td><td>${esc(r.product)}</td><td class="n b">${nf(r.qty)}</td><td class="n ${r.tds > 60 ? 'red' : ''}">${r.tds ?? ''}</td><td class="n">${r.ph ?? ''}</td><td>${esc(r.operator)}</td></tr>`).join('')}
+    </table></div></div>`;
+  const nb = $('#nb'); if (nb) nb.onclick = () => {
+    modal(`<h2>Log production batch</h2><form id="f">
+      <label class="f"><span>Product</span><select name="product_id" required>${opt(ME.products, null, p => p.name + ' — ' + p.unit)}</select></label>
+      <div class="fr"><label class="f"><span>Quantity (cans / cartons)</span><input name="qty" type="number" min="1" required></label><label class="f"><span>Date</span><input name="day" type="date" value="${ME.today}"></label></div>
+      <div class="fr"><label class="f"><span>TDS (ppm)</span><input name="tds" type="number" placeholder="e.g. 30"></label><label class="f"><span>pH</span><input name="ph" type="number" step="0.1" placeholder="e.g. 7.2"></label></div>
+      <label class="f"><span>Operator</span><input name="operator" value="${esc(ME.user.name)}"></label>
+      <div class="small mut" id="bomv" style="margin-bottom:10px"></div>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save batch</button></div></form>`);
+    bindForm('#f', async x => { const r = await api('/production', { body: x }); closeModal(); toast('Batch ' + r.batch_no + ' saved — stock updated'); route(); });
+  };
+};
+
+PAGES.inventory = async (m, arg) => {
+  const d = await api('/inventory');
+  const tab = arg || 'finished';
+  const canEdit = has('inventory');
+  let body = '';
+  if (tab === 'finished') body = `<div class="card"><div class="tw"><table><tr><th>Product</th><th>Unit</th><th class="n">In stock</th><th class="n">Min level</th><th>Recipe (per unit)</th></tr>
+    ${d.products.map(p => `<tr><td class="b">${esc(p.name)}${p.returnable ? ' <span class="pill">returnable</span>' : ''}</td><td>${esc(p.unit)}</td><td class="n b ${p.stock <= p.low_stock ? 'red' : ''}">${nf(p.stock)}</td><td class="n">${nf(p.low_stock)}</td><td class="small mut">${p.bom.map(b => `${+b.qty} ${esc(b.unit)} ${esc(b.name)}`).join(', ')}</td></tr>`).join('')}</table></div></div>`;
+  if (tab === 'raw') body = `<div class="card"><div class="tw"><table><tr><th>Raw material</th><th class="n">In stock</th><th class="n">Reorder at</th><th class="n">Use / day</th><th class="n">Days left</th><th class="n">Rate</th></tr>
+    ${d.materials.map(x => `<tr><td class="b">${esc(x.name)}</td><td class="n b ${x.stock <= x.reorder ? 'red' : ''}">${nf(x.stock, 1)} ${esc(x.unit)}</td><td class="n">${nf(x.reorder)}</td><td class="n">${nf(x.per_day, 1)}</td><td class="n">${x.days_left === null ? '—' : `<span class="pill ${x.days_left < 5 ? 'bad' : x.days_left < 10 ? 'warn' : 'ok'}">${nf(x.days_left, 0)} days</span>`}</td><td class="n">Rs ${nf(x.cost, 2)}</td></tr>`).join('')}</table></div></div>`;
+  if (tab === 'moves') body = `<div class="card"><div class="tw"><table><tr><th>Date</th><th>Item</th><th>Reason</th><th>Ref</th><th class="n">Qty</th><th>By</th></tr>
+    ${d.moves.map(x => `<tr><td>${dt(x.day)}</td><td>${esc(x.item)}<div class="small mut">${x.item_type}</div></td><td>${esc(x.reason)}</td><td><code>${esc(x.ref)}</code></td><td class="n b ${x.qty < 0 ? 'red' : 'green'}">${x.qty > 0 ? '+' : ''}${nf(x.qty, 2)}</td><td class="small">${esc(x.user_name)}</td></tr>`).join('')}</table></div></div>`;
+  if (tab === 'suppliers') {
+    const s = await api('/suppliers');
+    body = `<div class="grid g3">${s.suppliers.map(x => `<div class="card kpi"><div class="l">${esc(x.name)}</div><div class="v ${x.payable > 0 ? 'red' : ''}">${rs(x.payable)}</div><div class="s">payable · ${esc(x.items || '')}</div></div>`).join('')}</div>
+      <div class="card" style="margin-top:14px"><h3>Purchases</h3><div class="tw"><table><tr><th>Date</th><th>Supplier</th><th>Material</th><th class="n">Qty</th><th class="n">Rate</th><th class="n">Amount</th></tr>
+      ${s.purchases.map(p => `<tr><td>${dt(p.day)}</td><td>${esc(p.supplier)}</td><td>${esc(p.material)}</td><td class="n">${nf(p.qty)} ${esc(p.unit)}</td><td class="n">${nf(p.rate, 2)}</td><td class="n b">${rs(p.amount)}</td></tr>`).join('')}</table></div></div>`;
+    PAGES._suppliers = s.suppliers;
+  }
+  m.innerHTML = page('Inventory', 'Finished goods, raw material, suppliers and every stock movement',
+    canEdit ? '<button class="btn" id="adj">± Adjust stock</button><button class="btn p" id="pur">+ Purchase raw material</button>' : '') +
+    `<div class="tabs">${[['finished', 'Finished goods'], ['raw', 'Raw material'], ['suppliers', 'Suppliers & purchases'], ['moves', 'Stock ledger']].map(t => `<a href="#/inventory/${t[0]}" class="${tab === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>` + body;
+  if (!canEdit) return;
+  $('#adj').onclick = () => {
+    modal(`<h2>Adjust stock</h2><form id="f"><label class="f"><span>Item</span><select name="item">${d.products.map(p => `<option value="product:${p.id}">📦 ${esc(p.name)}</option>`).join('')}${d.materials.map(x => `<option value="material:${x.id}">🧴 ${esc(x.name)}</option>`).join('')}</select></label>
+      <div class="fr"><label class="f"><span>Quantity (+ add / − remove)</span><input name="qty" type="number" step="any" required placeholder="-5"></label><label class="f"><span>Reason</span><select name="reason"><option>Damaged / leaking</option><option>Physical count correction</option><option>Sample / free</option><option>Returned by distributor</option></select></label></div>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save</button></div></form>`);
+    bindForm('#f', async x => { const [t, id] = x.item.split(':'); await api('/stock/adjust', { body: { item_type: t, item_id: +id, qty: x.qty, reason: x.reason } }); closeModal(); toast('Stock adjusted'); route(); });
+  };
+  $('#pur').onclick = async () => {
+    const s = PAGES._suppliers || (await api('/suppliers')).suppliers;
+    modal(`<h2>Purchase raw material</h2><form id="f"><label class="f"><span>Supplier</span><select name="supplier_id" required>${opt(s)}</select></label>
+      <label class="f"><span>Material</span><select name="material_id" id="mat" required>${opt(d.materials, null, x => x.name + ' (' + x.unit + ')')}</select></label>
+      <div class="fr"><label class="f"><span>Quantity</span><input name="qty" type="number" step="any" required></label><label class="f"><span>Rate (Rs per unit)</span><input name="rate" id="rate" type="number" step="any" value="${d.materials[0]?.cost || ''}"></label></div>
+      <label class="f"><span>Date</span><input name="day" type="date" value="${ME.today}"></label>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save purchase</button></div></form>`);
+    $('#mat').onchange = e => $('#rate').value = d.materials.find(x => x.id === +e.target.value)?.cost || '';
+    bindForm('#f', async x => { await api('/purchases', { body: x }); closeModal(); toast('Purchase saved — stock added'); route(); });
+  };
+};
+
+const STATUS_FLOW = { pending: 'approved', approved: 'dispatched', dispatched: 'delivered' };
+const STATUS_BTN = { approved: 'Approve', dispatched: 'Dispatch', delivered: 'Mark delivered' };
+PAGES.orders = async (m, arg) => {
+  if (arg === 'new') return newOrder(m);
+  const st = arg || 'open';
+  const rows = await api('/orders?status=' + (st === 'open' ? 'all' : st));
+  const list = st === 'open' ? rows.filter(r => ['pending', 'approved', 'dispatched'].includes(r.status)) : rows;
+  const cnt = s => rows.filter(r => r.status === s).length;
+  m.innerHTML = page('Orders & Dispatch', 'Order taking → approval → loading & dispatch → delivery with empty-can return', has('orders') ? '<a class="btn p" href="#/orders/new">+ New order</a>' : '') +
+    `<div class="tabs">${[['open', 'Open'], ['pending', `Pending (${cnt('pending')})`], ['approved', 'Ready to dispatch'], ['dispatched', 'On the road'], ['delivered', 'Delivered'], ['cancelled', 'Cancelled']].map(t => `<a href="#/orders/${t[0]}" class="${st === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>
+    ${st === 'approved' && list.length ? `<div class="card" style="margin-bottom:14px"><h3>Loading sheet — all orders ready to dispatch</h3>${loadingSheet(list)}</div>` : ''}
+    <div class="mlist">${list.map(o => `<div class="mcard"><div class="row" style="justify-content:space-between"><b>${o.no}</b><span class="pill ${o.status}">${o.status}</span></div>
+      <div class="b" style="margin-top:4px">${esc(o.distributor)}</div><div class="small mut">${esc(o.area)} · ${dt(o.day)} · ${esc(o.created_by || '')}</div>
+      <div class="small" style="margin:6px 0">${o.items.map(i => `${nf(i.qty)} × ${esc(i.name)}`).join('<br>')}${o.vehicle ? `<div class="mut">🚚 ${esc(o.vehicle)} · ${esc(o.driver || '')}</div>` : ''}</div>
+      <div class="row" style="justify-content:space-between"><span class="big" style="font-size:18px">${rs(o.total)}</span><div class="row">${actionBtns(o)}</div></div></div>`).join('') || '<div class="card mut">No orders here</div>'}</div>
+    <div class="card dtable"><div class="tw"><table><tr><th>Order</th><th>Distributor</th><th>Items</th><th class="n">Amount</th><th>Status</th><th></th></tr>
+    ${list.map(o => `<tr><td><b>${o.no}</b><div class="small mut">${dt(o.day)} · ${esc(o.created_by || '')}</div></td><td>${esc(o.distributor)}<div class="small mut">${esc(o.area)}</div></td>
+      <td class="small">${o.items.map(i => `${nf(i.qty)} × ${esc(i.name)}`).join('<br>')}${o.vehicle ? `<div class="mut">🚚 ${esc(o.vehicle)} · ${esc(o.driver || '')}</div>` : ''}</td><td class="n b">${rs(o.total)}</td>
+      <td><span class="pill ${o.status}">${o.status}</span></td>
+      <td class="n"><div class="row" style="justify-content:flex-end">${actionBtns(o)}</div></td></tr>`).join('') || '<tr><td colspan=6 class="mut">No orders here</td></tr>'}
+    </table></div></div>`;
+  window._orders = rows;
+};
+function loadingSheet(list) {
+  const tot = {}; list.forEach(o => o.items.forEach(i => tot[i.name] = (tot[i.name] || 0) + i.qty));
+  return `<div class="row">${Object.entries(tot).map(([k, v]) => `<div class="card kpi" style="padding:10px 14px"><div class="l">${esc(k)}</div><div class="v">${nf(v)}</div></div>`).join('')}</div>`;
+}
+function actionBtns(o) {
+  const nx = STATUS_FLOW[o.status]; let h = '';
+  const ok = nx === 'approved' ? has('orders') : (nx === 'dispatched' || nx === 'delivered') ? has('dispatch') : false;
+  if (nx && ok) h += `<button class="btn sm ${nx === 'dispatched' ? 'p' : nx === 'delivered' ? 'g' : ''}" onclick="orderStep(${o.id},'${nx}')">${STATUS_BTN[nx]}</button>`;
+  if (['pending', 'approved'].includes(o.status) && has('orders')) h += `<button class="btn sm r" onclick="orderStep(${o.id},'cancelled')">Cancel</button>`;
+  if (['dispatched', 'delivered'].includes(o.status) && o.phone) h += `<a class="btn sm" target="_blank" href="${wa(o.phone, `Assalam o Alaikum ${o.distributor},\n${ME.settings.company}: order ${o.no} ${o.status === 'delivered' ? 'delivered' : 'dispatched'}.\n${o.items.map(i => `${i.qty} × ${i.name}`).join('\n')}\nAmount: ${rs(o.total)}${o.vehicle ? `\nVehicle: ${o.vehicle} (${o.driver || ''})` : ''}\nShukriya!`)}">WhatsApp</a>`;
+  return h;
+}
+window.orderStep = async (id, to) => {
+  const o = window._orders.find(x => x.id === id);
+  if (to === 'dispatched') {
+    modal(`<h2>Dispatch ${o.no}</h2><p class="mut">${esc(o.distributor)} — ${o.items.map(i => `${i.qty} × ${esc(i.name)}`).join(', ')}</p><form id="f">
+      <div class="fr"><label class="f"><span>Vehicle</span><input name="vehicle" list="veh" placeholder="LES-4521 (Shehzore)"><datalist id="veh"><option>LES-4521 (Shehzore)</option><option>FDA-7788 (Mazda)</option><option>FSD-1290 (Loader)</option></datalist></label>
+      <label class="f"><span>Driver</span><input name="driver" placeholder="Riaz"></label></div>
+      <div class="alert info">Dispatch will reduce finished stock, add ${rs(o.total)} to the distributor’s ledger and record the 19 L cans given.</div>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Confirm dispatch</button></div></form>`);
+    return bindForm('#f', async x => { await api(`/orders/${id}/status`, { body: { status: to, ...x } }); closeModal(); toast(o.no + ' dispatched'); route(); });
+  }
+  if (to === 'delivered') {
+    const ret = o.items.filter(i => ME.products.find(p => p.id === i.product_id)?.returnable);
+    modal(`<h2>Delivered ${o.no}</h2><form id="f">
+      ${ret.map(i => `<label class="f"><span>Empty ${esc(i.name)} returned (given ${i.qty})</span><input name="ret_${i.product_id}" type="number" min="0" value="${i.qty}"></label>`).join('')}
+      <label class="f"><span>Cash collected by driver (optional)</span><input name="cash" type="number" min="0" placeholder="0"></label>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn g" type="submit">Mark delivered</button></div></form>`);
+    return bindForm('#f', async x => {
+      const returned = {}; Object.keys(x).filter(k => k.startsWith('ret_')).forEach(k => returned[k.slice(4)] = x[k]);
+      await api(`/orders/${id}/status`, { body: { status: to, returned, cash: x.cash } }); closeModal(); toast(o.no + ' delivered'); route();
+    });
+  }
+  if (to === 'cancelled' && !confirm('Cancel ' + o.no + '?')) return;
+  try { await api(`/orders/${id}/status`, { body: { status: to } }); toast(o.no + ' → ' + to); route(); } catch (e) { toast(e.message, true); }
+};
+async function newOrder(m, portal) {
+  const dists = portal ? [] : ME.distributors;
+  let rates = {};
+  m.innerHTML = page(portal ? 'Place Order' : 'New order', portal ? 'Your order goes straight to the plant’s order desk' : 'Phone / WhatsApp / walk-in order from a distributor') +
+    `<div class="card" style="max-width:640px"><form id="f">
+    ${portal ? '' : `<label class="f"><span>Distributor</span><select name="distributor_id" id="dist" required><option value="">Choose…</option>${opt(dists, null, d => d.name + ' — ' + (d.area || ''))}</select></label><div id="dinfo" class="small mut" style="margin:-4px 0 10px"></div>`}
+    <div class="items" id="items"></div><button type="button" class="btn sm" id="add">+ Add product</button>
+    <label class="f" style="margin-top:12px"><span>Notes</span><input name="notes" placeholder="e.g. deliver before 11 am"></label>
+    <div class="row" style="justify-content:space-between;margin-top:8px"><div class="big" id="tot">Rs 0</div><button class="btn p" type="submit">${portal ? 'Send order' : 'Save order'}</button></div></form></div>`;
+  const price = pid => rates[pid] ?? ME.products.find(p => p.id === +pid)?.price ?? 0;
+  const addRow = (pid = '', qty = '') => {
+    const div = document.createElement('div'); div.className = 'it';
+    div.innerHTML = `<select class="pid">${ME.products.map(p => `<option value="${p.id}" ${+pid === p.id ? 'selected' : ''}>${esc(p.name)} (${esc(p.unit)})</option>`).join('')}</select><input class="qty" type="number" min="1" placeholder="Qty" value="${qty}"><button type="button" class="btn sm r">✕</button>`;
+    div.querySelector('button').onclick = () => { div.remove(); calc(); };
+    div.querySelectorAll('select,input').forEach(e => e.oninput = calc);
+    $('#items').appendChild(div);
+  };
+  const calc = () => { let t = 0; document.querySelectorAll('#items .it').forEach(r => t += price(r.querySelector('.pid').value) * (+r.querySelector('.qty').value || 0)); $('#tot').textContent = rs(t); };
+  addRow(ME.products[0]?.id); $('#add').onclick = () => addRow(ME.products[ME.products.length > 1 ? 1 : 0]?.id);
+  if (!portal) $('#dist').onchange = async e => {
+    rates = {}; if (!e.target.value) return;
+    const d = await api('/distributors/' + e.target.value); d.rates.forEach(r => { if (r.price) rates[r.product_id] = r.price; });
+    $('#dinfo').innerHTML = `Balance <b class="${d.credit_limit && d.balance > d.credit_limit ? 'red' : ''}">${rs(d.balance)}</b> · limit ${rs(d.credit_limit)} · ${nf(d.empties_held)} empty cans held${Object.keys(rates).length ? ' · <span class="pill">special rates</span>' : ''}`; calc();
+  };
+  bindForm('#f', async x => {
+    const items = [...document.querySelectorAll('#items .it')].map(r => ({ product_id: r.querySelector('.pid').value, qty: r.querySelector('.qty').value }));
+    const r = await api('/orders', { body: { ...x, items } });
+    if (r.warning) toast('⚠️ ' + r.warning, true); else toast('Order ' + r.no + ' saved');
+    location.hash = portal ? '#/myorders' : '#/orders/pending';
+  });
+}
+
+PAGES.distributors = async m => {
+  const ds = await api('/distributors');
+  m.innerHTML = page('Distributors', `${ds.filter(d => d.active).length} active distributors · total due ${rs(ds.reduce((s, d) => s + d.balance, 0))}`, has('distributors') ? '<button class="btn p" id="nd">+ Add distributor</button>' : '') +
+    `<div class="mlist">${ds.map(d => `<div class="mcard" onclick="location.hash='#/distributor/${d.id}'"><div class="row" style="justify-content:space-between;align-items:flex-start"><div><b>${esc(d.name)}</b><div class="small mut">${esc(d.area || '')} · ${esc(d.owner || '')}</div></div>
+      <div style="text-align:right"><b class="${d.credit_limit && d.balance > d.credit_limit ? 'red' : ''}">${rs(d.balance)}</b>${d.credit_limit && d.balance > d.credit_limit ? '<div><span class="pill bad">over limit</span></div>' : ''}</div></div>
+      <div class="small mut" style="margin-top:6px">${d.orders30} orders (30 d) · ${nf(d.empties)} empty cans · limit ${rs(d.credit_limit)}</div></div>`).join('')}</div>
+    <div class="card dtable"><div class="tw"><table><tr><th>Distributor</th><th>Area</th><th class="n">Orders (30 d)</th><th class="n">Empty cans held</th><th class="n">Credit limit</th><th class="n">Balance due</th></tr>
+    ${ds.map(d => `<tr class="click" onclick="location.hash='#/distributor/${d.id}'"><td class="b">${esc(d.name)}${d.active ? '' : ' <span class="pill">inactive</span>'}<div class="small mut">${esc(d.owner || '')} · ${esc(d.phone || '')}</div></td><td>${esc(d.area || '')}</td>
+      <td class="n">${d.orders30}<div class="small mut">last ${dt(d.last_order)}</div></td><td class="n">${nf(d.empties)}</td><td class="n">${rs(d.credit_limit)}</td>
+      <td class="n b ${d.credit_limit && d.balance > d.credit_limit ? 'red' : ''}">${rs(d.balance)}${d.credit_limit && d.balance > d.credit_limit ? '<div><span class="pill bad">over limit</span></div>' : ''}</td></tr>`).join('')}
+    </table></div></div>`;
+  const nd = $('#nd'); if (nd) nd.onclick = () => distForm();
+};
+function distForm(d = {}) {
+  modal(`<h2>${d.id ? 'Edit' : 'Add'} distributor</h2><form id="f">
+    <label class="f"><span>Business name</span><input name="name" value="${esc(d.name || '')}" required></label>
+    <div class="fr"><label class="f"><span>Owner</span><input name="owner" value="${esc(d.owner || '')}"></label><label class="f"><span>Phone / WhatsApp</span><input name="phone" value="${esc(d.phone || '')}" placeholder="03xx…"></label></div>
+    <div class="fr"><label class="f"><span>Area / route</span><input name="area" value="${esc(d.area || '')}"></label><label class="f"><span>Credit limit (Rs)</span><input name="credit_limit" type="number" value="${d.credit_limit || ''}"></label></div>
+    ${d.id ? `<div class="small mut" style="margin-bottom:6px">Special rates (blank = standard rate)</div><div class="fr">${d.rates.map(r => `<label class="f"><span>${esc(r.name)} (std ${r.default_price})</span><input name="rate_${r.product_id}" type="number" value="${r.price ?? ''}"></label>`).join('')}</div>
+      <label class="f"><span>Status</span><select name="active"><option value="1">Active</option><option value="0" ${d.active ? '' : 'selected'}>Inactive</option></select></label>`
+    : `<label class="f"><span>Opening balance (Rs, optional)</span><input name="opening" type="number"></label>`}
+    <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save</button></div></form>`);
+  bindForm('#f', async x => {
+    if (d.id) { x.rates = d.rates.map(r => ({ product_id: r.product_id, price: x['rate_' + r.product_id] })); x.active = x.active === '1'; await api('/distributors/' + d.id, { method: 'PUT', body: x }); }
+    else await api('/distributors', { body: x });
+    closeModal(); toast('Saved'); ME.distributors = (await api('/me')).distributors; route();
+  });
+}
+function statementText(d) {
+  const last = d.ledger.slice(0, 8).reverse();
+  return `Assalam o Alaikum ${d.name},\n${ME.settings.company} — account statement\n\n${last.map(l => `${dt(l.day)} ${l.kind === 'sale' ? 'Bill ' + l.ref : l.kind === 'payment' ? 'Received (' + (l.method || '') + ')' : l.note}: ${l.debit ? rs(l.debit) : '-' + rs(l.credit)}`).join('\n')}\n\nBalance due: ${rs(d.balance)}\nEmpty 19 L cans with you: ${nf(d.empties_held)}\n\nShukriya`;
+}
+function ledgerTable(d) {
+  return `<div class="tw"><table><tr><th>Date</th><th>Detail</th><th class="n">Bill (Dr)</th><th class="n">Paid (Cr)</th><th class="n">Balance</th></tr>
+    ${d.ledger.map(l => `<tr><td style="white-space:nowrap">${dt(l.day)}</td><td>${l.kind === 'sale' ? 'Goods — <code>' + esc(l.ref) + '</code>' : l.kind === 'payment' ? 'Payment · ' + esc(l.method || '') : esc(l.note || l.kind)}</td><td class="n">${l.debit ? rs(l.debit) : ''}</td><td class="n green">${l.credit ? rs(l.credit) : ''}</td><td class="n b">${rs(l.balance)}</td></tr>`).join('')}</table></div>`;
+}
+PAGES.distributor = async (m, id) => {
+  const d = await api('/distributors/' + id);
+  window._orders = d.orders.map(o => ({ ...o, no: 'SO-' + String(o.id).padStart(4, '0'), items: [], distributor: d.name, phone: d.phone }));
+  m.innerHTML = page(esc(d.name), `${esc(d.owner || '')} · ${esc(d.phone || '')} · ${esc(d.area || '')}`,
+    `<a class="btn" href="#/distributors">← Back</a>${has('distributors') ? '<button class="btn" id="ed">Edit / rates</button>' : ''}${d.phone ? `<a class="btn" target="_blank" href="${wa(d.phone, statementText(d))}">📲 WhatsApp statement</a>` : ''}${has('accounts') ? '<button class="btn p" id="pay">+ Receive payment</button>' : ''}`) +
+    `<div class="grid g4"><div class="card kpi"><div class="l">Balance due</div><div class="v ${d.credit_limit && d.balance > d.credit_limit ? 'red' : ''}">${rs(d.balance)}</div><div class="s">Limit ${rs(d.credit_limit)}</div></div>
+    <div class="card kpi"><div class="l">Empty 19 L cans held</div><div class="v">${nf(d.empties_held)}</div><div class="s">${has('dispatch') || has('distributors') ? '<a href="#" id="ret">Record return</a>' : ''}</div></div>
+    <div class="card kpi"><div class="l">Recent orders</div><div class="v">${d.orders.length}</div><div class="s">${rs(d.orders.filter(o => ['dispatched', 'delivered'].includes(o.status)).reduce((s, o) => s + o.total, 0))} dispatched</div></div>
+    <div class="card kpi"><div class="l">Rates</div><div class="v small" style="font-size:13px;font-weight:500">${d.rates.map(r => `${esc(r.name)}: <b>${r.price ?? r.default_price}</b>${r.price ? ' ★' : ''}`).join('<br>')}</div></div></div>
+    <div class="grid g2" style="margin-top:14px"><div class="card"><h3>Ledger</h3>${ledgerTable(d)}</div>
+    <div class="card"><h3>Recent orders</h3><table>${d.orders.map(o => `<tr><td><b>SO-${String(o.id).padStart(4, '0')}</b><div class="small mut">${dt(o.day)}</div></td><td><span class="pill ${o.status}">${o.status}</span></td><td class="n">${rs(o.total)}</td></tr>`).join('')}</table>
+    <h3 style="margin-top:16px">Empty can movement</h3><table>${d.empties.map(e => `<tr><td>${dt(e.day)}</td><td>${esc(e.ref)}</td><td class="n">${e.given ? '+' + e.given + ' given' : ''}</td><td class="n green">${e.returned ? e.returned + ' back' : ''}</td></tr>`).join('')}</table></div></div>`;
+  const ed = $('#ed'); if (ed) ed.onclick = () => distForm(d);
+  const pay = $('#pay'); if (pay) pay.onclick = () => payForm(d.id);
+  const ret = $('#ret'); if (ret) ret.onclick = e => { e.preventDefault();
+    modal(`<h2>Empty cans returned</h2><form id="f"><label class="f"><span>Number of empty 19 L cans returned</span><input name="returned" type="number" min="1" required></label><div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save</button></div></form>`);
+    bindForm('#f', async x => { await api('/empties', { body: { distributor_id: d.id, product_id: ME.products.find(p => p.returnable)?.id, returned: x.returned } }); closeModal(); toast('Saved'); route(); }); };
+};
+function payForm(distId) {
+  modal(`<h2>Receive payment</h2><form id="f">
+    <label class="f"><span>Distributor</span><select name="distributor_id" required>${opt(ME.distributors, distId)}</select></label>
+    <div class="fr"><label class="f"><span>Amount (Rs)</span><input name="amount" type="number" min="1" required></label><label class="f"><span>Method</span><select name="method"><option>Cash</option><option>Bank transfer</option><option>JazzCash</option><option>Easypaisa</option><option>Cheque</option></select></label></div>
+    <div class="fr"><label class="f"><span>Date</span><input name="day" type="date" value="${ME.today}"></label><label class="f"><span>Note</span><input name="note" placeholder="Receipt no. / cheque no."></label></div>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save payment</button></div></form>`);
+  bindForm('#f', async x => { await api('/payments', { body: x }); closeModal(); toast('Payment saved'); route(); });
+}
+
+PAGES.accounts = async (m, arg) => {
+  const [tab, mon] = (arg || 'cash').split(':'); const month = mon || ME.today.slice(0, 7);
+  const d = await api('/accounts?month=' + month);
+  let body = '';
+  if (tab === 'cash') body = `<div class="grid g4"><div class="card kpi"><div class="l">Money in</div><div class="v green">${rs(d.totalIn)}</div></div><div class="card kpi"><div class="l">Money out</div><div class="v red">${rs(d.totalOut)}</div></div>
+    <div class="card kpi"><div class="l">Net for month</div><div class="v">${rs(d.totalIn - d.totalOut)}</div></div><div class="card kpi"><div class="l">By method</div><div class="small">${Object.entries(d.byMethod).map(([k, v]) => `${esc(k)}: <b>${rs(v)}</b>`).join('<br>')}</div></div></div>
+    <div class="card" style="margin-top:14px"><h3>Cash book</h3><div class="tw"><table><tr><th>Date</th><th>Party / head</th><th>Detail</th><th>Method</th><th class="n">In</th><th class="n">Out</th><th class="n">Running</th></tr>
+    ${d.book.map(r => `<tr><td>${dt(r.day)}</td><td>${esc(r.who)}</td><td class="small">${esc(r.what)}</td><td class="small">${esc(r.method || '')}</td><td class="n green">${r.in ? rs(r.in) : ''}</td><td class="n red">${r.out ? rs(r.out) : ''}</td><td class="n b">${rs(r.balance)}</td></tr>`).join('')}</table></div></div>`;
+  if (tab === 'expenses') body = `<div class="grid g2"><div class="card"><h3>By category</h3><table>${d.cats.map(c => `<tr><td>${esc(c.category)}</td><td class="n b">${rs(c.v)}</td></tr>`).join('')}</table></div>
+    <div class="card"><h3>Expense entries</h3><div class="tw" style="max-height:420px;overflow:auto"><table>${d.expenses.map(e => `<tr><td>${dt(e.day)}</td><td>${esc(e.who)}<div class="small mut">${esc(e.what || '')}</div></td><td class="n b">${rs(e.amount)}</td></tr>`).join('')}</table></div></div></div>`;
+  if (tab === 'payments') body = `<div class="card"><h3>Recent payments from distributors</h3><div class="tw"><table><tr><th>Date</th><th>Distributor</th><th>Method</th><th>Note</th><th class="n">Amount</th></tr>
+    ${d.payments.map(p => `<tr><td>${dt(p.day)}</td><td>${esc(p.distributor)}</td><td>${esc(p.method || '')}</td><td class="small">${esc(p.note || '')}</td><td class="n b green">${rs(p.credit)}</td></tr>`).join('')}</table></div></div>`;
+  if (tab === 'suppliers') {
+    const s = await api('/suppliers');
+    body = `<div class="card"><h3>Supplier payables</h3><table><tr><th>Supplier</th><th class="n">Purchased</th><th class="n">Paid</th><th class="n">Payable</th><th></th></tr>
+      ${s.suppliers.map(x => `<tr><td class="b">${esc(x.name)}<div class="small mut">${esc(x.items || '')}</div></td><td class="n">${rs(x.purchased)}</td><td class="n">${rs(x.paid)}</td><td class="n b red">${rs(x.payable)}</td><td class="n"><button class="btn sm" onclick="supPay(${x.id})">Pay</button></td></tr>`).join('')}</table></div>
+      <div class="card" style="margin-top:14px"><h3>Payments to suppliers</h3><table>${s.payments.map(p => `<tr><td>${dt(p.day)}</td><td>${esc(p.supplier)}</td><td>${esc(p.method || '')}</td><td class="n b">${rs(p.amount)}</td></tr>`).join('')}</table></div>`;
+    window._sup = s.suppliers;
+  }
+  m.innerHTML = page('Accounts', 'Cash book, distributor payments, expenses and supplier payables',
+    `<input type="month" value="${month}" style="width:auto" onchange="location.hash='#/accounts/${tab}:'+this.value"><button class="btn" id="exp">+ Expense</button><button class="btn p" id="pay">+ Receive payment</button>`) +
+    `<div class="tabs">${[['cash', 'Cash book'], ['payments', 'Receipts'], ['expenses', 'Expenses'], ['suppliers', 'Supplier payables']].map(t => `<a href="#/accounts/${t[0]}:${month}" class="${tab === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>` + body;
+  $('#pay').onclick = () => payForm();
+  $('#exp').onclick = () => {
+    modal(`<h2>Add expense</h2><form id="f"><label class="f"><span>Category</span><input name="category" list="cats" required placeholder="Diesel / generator"><datalist id="cats">${['Electricity (WAPDA/FESCO)', 'Salaries', 'Diesel / generator', 'RO membranes & filters', 'Lab & chemicals', 'Maintenance', 'Vehicle fuel', 'Rent', 'Tea & misc'].map(c => `<option>${c}</option>`).join('')}</datalist></label>
+      <div class="fr"><label class="f"><span>Amount (Rs)</span><input name="amount" type="number" min="1" required></label><label class="f"><span>Paid by</span><select name="method"><option>Cash</option><option>Bank transfer</option><option>JazzCash</option><option>Easypaisa</option></select></label></div>
+      <div class="fr"><label class="f"><span>Date</span><input name="day" type="date" value="${ME.today}"></label><label class="f"><span>Note</span><input name="note"></label></div>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save</button></div></form>`);
+    bindForm('#f', async x => { await api('/expenses', { body: x }); closeModal(); toast('Expense saved'); route(); });
+  };
+};
+window.supPay = id => {
+  const s = window._sup.find(x => x.id === id);
+  modal(`<h2>Pay ${esc(s.name)}</h2><p class="mut">Payable: ${rs(s.payable)}</p><form id="f"><div class="fr"><label class="f"><span>Amount</span><input name="amount" type="number" min="1" required value="${Math.max(0, s.payable)}"></label><label class="f"><span>Method</span><select name="method"><option>Bank transfer</option><option>Cash</option><option>Cheque</option></select></label></div>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save</button></div></form>`);
+  bindForm('#f', async x => { await api('/supplier-payments', { body: { ...x, supplier_id: id } }); closeModal(); toast('Saved'); route(); });
+};
+
+PAGES.reports = async (m, arg) => {
+  const month = arg || ME.today.slice(0, 7);
+  const d = await api('/reports?month=' + month);
+  const mName = new Date(month + '-01T00:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+  const flows = d.sensors.filter(s => s.kind === 'flow');
+  m.innerHTML = page('Monthly report — ' + mName, esc(ME.settings.company) + ' · ' + esc(ME.settings.city || ''), `<input type="month" value="${month}" style="width:auto" onchange="location.hash='#/reports/'+this.value"><button class="btn p" onclick="print()">🖨 Print / PDF</button>`) +
+    `<div class="grid g4"><div class="card kpi"><div class="l">Sales</div><div class="v">${rs(d.pl.sales)}</div><div class="s">Received ${rs(d.received)}</div></div>
+    <div class="card kpi"><div class="l">Cost of goods (est.)</div><div class="v">${rs(d.pl.cogs)}</div><div class="s">Material purchases ${rs(d.purchases)}</div></div>
+    <div class="card kpi"><div class="l">Expenses</div><div class="v">${rs(d.pl.expenses)}</div></div>
+    <div class="card kpi"><div class="l">Net profit (est.)</div><div class="v ${d.pl.net < 0 ? 'red' : 'green'}">${rs(d.pl.net)}</div><div class="s">Gross ${rs(d.pl.gross)}</div></div></div>
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card"><h3>Sales by product</h3><table><tr><th>Product</th><th class="n">Qty</th><th class="n">Amount</th></tr>${d.byProduct.map(r => `<tr><td>${esc(r.name)}</td><td class="n">${nf(r.qty)}</td><td class="n b">${rs(r.amount)}</td></tr>`).join('')}</table></div>
+      <div class="card"><h3>Production</h3><table><tr><th>Product</th><th class="n">Batches</th><th class="n">Qty</th><th class="n">Litres</th></tr>${d.prod.map(r => `<tr><td>${esc(r.name)}</td><td class="n">${r.batches}</td><td class="n b">${nf(r.qty)}</td><td class="n">${nf(r.litres)}</td></tr>`).join('')}</table></div>
+      <div class="card"><h3>Sales by distributor</h3><table><tr><th>Distributor</th><th class="n">Orders</th><th class="n">Amount</th></tr>${d.byDist.map(r => `<tr><td>${esc(r.name)}<div class="small mut">${esc(r.area || '')}</div></td><td class="n">${r.orders}</td><td class="n b">${rs(r.amount)}</td></tr>`).join('')}</table></div>
+      <div class="card"><h3>Expenses</h3><table>${d.exp.map(r => `<tr><td>${esc(r.category)}</td><td class="n b">${rs(r.v)}</td></tr>`).join('')}</table>
+      <h3 style="margin-top:16px">Meters vs logged production</h3><table><tr><th>Line</th><th class="n">Metered L</th><th class="n">Logged L</th><th class="n">Gap</th></tr>${flows.map(s => `<tr><td class="small">${esc(s.name)}</td><td class="n">${nf(s.litres)}</td><td class="n">${nf(s.logged_litres)}</td><td class="n ${s.variance > 6 ? 'red b' : ''}">${s.variance === null ? '—' : nf(s.variance, 1) + '%'}</td></tr>`).join('')}</table></div>
+    </div>`;
+};
+
+PAGES.settings = async (m, arg) => {
+  const tab = arg || 'company';
+  const d = await api('/admin');
+  let body = '';
+  if (tab === 'company') body = `<div class="card" style="max-width:560px"><form id="f"><label class="f"><span>Plant / company name</span><input name="company" value="${esc(ME.settings.company)}"></label>
+    <div class="fr"><label class="f"><span>City</span><input name="city" value="${esc(ME.settings.city || '')}"></label><label class="f"><span>Phone</span><input name="phone" value="${esc(ME.settings.phone || '')}"></label></div>
+    <button class="btn p" type="submit">Save</button></form>
+    <hr style="border:none;border-top:1px solid var(--line);margin:18px 0"><div class="small mut">Demo tools</div><button class="btn r" id="reset" style="margin-top:8px">Reset demo data</button><div class="small mut" style="margin-top:6px">Clears everything and reloads fresh sample data for 30 days.</div></div>`;
+  if (tab === 'users') body = `<div class="card"><h3>Logins & roles <button class="btn sm p" id="nu">+ Add login</button></h3><table><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th><th></th></tr>
+    ${d.users.map(u => `<tr><td>${esc(u.name)}${u.distributor ? `<div class="small mut">${esc(u.distributor)}</div>` : ''}</td><td><code>${esc(u.username)}</code></td><td>${ROLE_NAME[u.role] || u.role}</td><td>${u.active ? '<span class="pill ok">active</span>' : '<span class="pill">off</span>'}</td>
+    <td class="n">${u.role === 'superadmin' ? '' : `<button class="btn sm" onclick="userPw(${u.id})">Password</button> <button class="btn sm" onclick="userToggle(${u.id},${!u.active})">${u.active ? 'Disable' : 'Enable'}</button>`}</td></tr>`).join('')}</table>
+    <div class="small mut" style="margin-top:10px"><b>Roles:</b> Production — log batches, meters · Store & Dispatch — stock, purchases, loading, dispatch · Order Desk — orders, distributors · Accountant — payments, expenses, ledgers, reports · Distributor — places own orders, sees own ledger.</div></div>`;
+  if (tab === 'products') body = `<div class="card"><h3>Products <button class="btn sm p" onclick="prodForm()">+ Add product</button></h3><table><tr><th>Name</th><th>Unit</th><th class="n">Litres/unit</th><th class="n">Rate</th><th class="n">Cost</th><th>Line</th><th></th></tr>
+    ${d.products.map(p => `<tr><td class="b">${esc(p.name)}${p.returnable ? ' <span class="pill">returnable</span>' : ''}</td><td>${esc(p.unit)}</td><td class="n">${nf(p.litres, 1)}</td><td class="n">${rs(p.price)}</td><td class="n">${rs(p.cost)}</td><td>${esc(p.line || '')}</td><td class="n"><button class="btn sm" onclick="prodForm(${p.id})">Edit</button></td></tr>`).join('')}</table></div>
+    <div class="card" style="margin-top:14px"><h3>Raw materials <button class="btn sm p" onclick="matForm()">+ Add material</button></h3><table><tr><th>Name</th><th>Unit</th><th class="n">Reorder at</th><th class="n">Rate</th><th></th></tr>
+    ${d.materials.map(x => `<tr><td>${esc(x.name)}</td><td>${esc(x.unit)}</td><td class="n">${nf(x.reorder)}</td><td class="n">${nf(x.cost, 2)}</td><td class="n"><button class="btn sm" onclick="matForm(${x.id})">Edit</button></td></tr>`).join('')}</table></div>`;
+  if (tab === 'devices') body = `<div class="card"><h3>Meters & cameras <button class="btn sm p" id="ndv">+ Add device</button></h3><table><tr><th>Device</th><th>Type</th><th>Line</th><th>Key</th><th>Last seen</th></tr>
+    ${d.devices.map(x => `<tr><td class="b">${esc(x.name)}</td><td>${x.kind === 'flow' ? 'Flow meter' : x.kind === 'camera' ? 'Camera fill counter' : 'Level sensor'}${x.capacity_l > 0 ? ` · ${nf(x.capacity_l)} L` : ''}</td><td>${esc(x.line)}</td><td><code>${esc(x.api_key)}</code></td><td>${ago(x.last_seen)}</td></tr>`).join('')}</table>
+    <p class="small mut">Line must match the product’s line (e.g. <code>can19</code>, <code>bottle</code>) so the app can convert litres into units. Use <code>tank</code> for the treated-water tank.</p></div>`;
+  m.innerHTML = page('Settings', 'Company, logins, products, recipes and devices') +
+    `<div class="tabs">${[['company', 'Company'], ['users', 'Logins & roles'], ['products', 'Products & recipes'], ['devices', 'Meters & cameras']].map(t => `<a href="#/settings/${t[0]}" class="${tab === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>` + body;
+  window._adm = d;
+  if (tab === 'company') {
+    bindForm('#f', async x => { await api('/settings', { method: 'PUT', body: x }); ME.settings = { ...ME.settings, ...x }; toast('Saved'); shell(); route(); });
+    $('#reset').onclick = async () => { if (!confirm('Reset ALL data to fresh demo data?')) return; toast('Resetting… (takes a few seconds)'); try { await api('/demo/reset', { body: {} }); location.reload(); } catch (e) { toast(e.message, true); } };
+  }
+  if (tab === 'users') $('#nu').onclick = () => {
+    modal(`<h2>Add login</h2><form id="f"><label class="f"><span>Name</span><input name="name" required></label><div class="fr"><label class="f"><span>Username</span><input name="username" required></label><label class="f"><span>Password</span><input name="password" required></label></div>
+      <label class="f"><span>Role</span><select name="role" id="role">${['admin', 'production', 'store', 'sales', 'accounts', 'distributor'].map(r => `<option value="${r}">${ROLE_NAME[r]}</option>`).join('')}</select></label>
+      <label class="f" id="dsel" style="display:none"><span>Distributor</span><select name="distributor_id">${opt(ME.distributors)}</select></label>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Create</button></div></form>`);
+    $('#role').onchange = e => $('#dsel').style.display = e.target.value === 'distributor' ? '' : 'none';
+    bindForm('#f', async x => { await api('/users', { body: x }); closeModal(); toast('Login created'); route(); });
+  };
+  if (tab === 'devices') $('#ndv').onclick = () => {
+    modal(`<h2>Add meter / camera</h2><form id="f"><label class="f"><span>Name</span><input name="name" required placeholder="Bottle line 2 — flow meter"></label>
+      <div class="fr"><label class="f"><span>Type</span><select name="kind"><option value="flow">Flow meter</option><option value="camera">Camera fill counter</option><option value="level">Level sensor</option></select></label><label class="f"><span>Line</span><input name="line" value="bottle"></label></div>
+      <label class="f"><span>Tank capacity (litres, for camera/level)</span><input name="capacity_l" type="number"></label>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Add</button></div></form>`);
+    bindForm('#f', async x => { const r = await api('/devices', { body: x }); closeModal(); toast('Device key: ' + r.api_key); route(); });
+  };
+};
+window.userPw = id => { const pw = prompt('New password'); if (pw) api('/users/' + id, { method: 'PUT', body: { password: pw } }).then(() => toast('Password changed')).catch(e => toast(e.message, true)); };
+window.userToggle = (id, active) => api('/users/' + id, { method: 'PUT', body: { active } }).then(route).catch(e => toast(e.message, true));
+window.prodForm = id => {
+  const d = window._adm, p = d.products.find(x => x.id === id) || { unit: 'pcs', pack_size: 1 };
+  const bom = d.bom.filter(b => b.product_id === id);
+  modal(`<h2>${id ? 'Edit' : 'Add'} product</h2><form id="f"><label class="f"><span>Name</span><input name="name" value="${esc(p.name || '')}" required></label>
+    <div class="fr"><label class="f"><span>Sell unit</span><input name="unit" value="${esc(p.unit)}"></label><label class="f"><span>Bottles per unit</span><input name="pack_size" type="number" value="${p.pack_size}"></label></div>
+    <div class="fr"><label class="f"><span>Water per unit (litres)</span><input name="litres" type="number" step="any" value="${p.litres || ''}"></label><label class="f"><span>Filling line</span><input name="line" value="${esc(p.line || '')}"></label></div>
+    <div class="fr"><label class="f"><span>Distributor rate (Rs)</span><input name="price" type="number" value="${p.price || ''}"></label><label class="f"><span>Cost per unit (Rs)</span><input name="cost" type="number" value="${p.cost || ''}"></label></div>
+    <div class="fr"><label class="f"><span>Low stock alert at</span><input name="low_stock" type="number" value="${p.low_stock || ''}"></label><label class="f"><span>Returnable container?</span><select name="returnable"><option value="">No</option><option value="1" ${p.returnable ? 'selected' : ''}>Yes (track empties)</option></select></label></div>
+    <div class="small mut" style="margin-bottom:6px">Recipe — raw material used per unit</div>
+    ${d.materials.map(x => `<div class="row" style="margin-bottom:4px"><span style="flex:1" class="small">${esc(x.name)} (${esc(x.unit)})</span><input style="width:100px" name="bom_${x.id}" type="number" step="any" value="${bom.find(b => b.material_id === x.id)?.qty ?? ''}"></div>`).join('')}
+    <div class="row" style="justify-content:flex-end;margin-top:10px"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save</button></div></form>`);
+  bindForm('#f', async x => {
+    const b = d.materials.map(mm => ({ material_id: mm.id, qty: x['bom_' + mm.id] })).filter(z => +z.qty > 0);
+    await api('/products', { body: { ...x, id, returnable: !!x.returnable, bom: b } }); closeModal(); toast('Saved'); ME = await api('/me'); route();
+  });
+};
+window.matForm = id => {
+  const x = window._adm.materials.find(z => z.id === id) || { unit: 'pcs' };
+  modal(`<h2>${id ? 'Edit' : 'Add'} raw material</h2><form id="f"><label class="f"><span>Name</span><input name="name" value="${esc(x.name || '')}" required></label>
+    <div class="fr"><label class="f"><span>Unit</span><input name="unit" value="${esc(x.unit)}"></label><label class="f"><span>Reorder level</span><input name="reorder" type="number" value="${x.reorder || ''}"></label></div>
+    <label class="f"><span>Rate (Rs per unit)</span><input name="cost" type="number" step="any" value="${x.cost || ''}"></label>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save</button></div></form>`);
+  bindForm('#f', async v => { await api('/materials', { body: { ...v, id } }); closeModal(); toast('Saved'); route(); });
+};
+
+// ---------- distributor portal ----------
+PAGES.portal = async m => {
+  const d = await api('/portal');
+  m.innerHTML = page('Assalam o Alaikum, ' + esc(d.owner || d.name), esc(d.name) + ' · ' + esc(d.area || ''), '<a class="btn p" href="#/neworder">+ Place order</a>') +
+    `<div class="grid g3"><div class="card kpi"><div class="l">Balance due</div><div class="v">${rs(d.balance)}</div><div class="s">Credit limit ${rs(d.credit_limit)}</div></div>
+    <div class="card kpi"><div class="l">Empty 19 L cans with you</div><div class="v">${nf(d.empties_held)}</div></div>
+    <div class="card kpi"><div class="l">Your rates</div><div class="small">${d.rates.map(r => `${esc(r.name)}: <b>${rs(r.price ?? r.default_price)}</b>`).join('<br>')}</div></div></div>
+    <div class="card" style="margin-top:14px"><h3>Account statement</h3>${ledgerTable(d)}</div>`;
+};
+PAGES.neworder = m => newOrder(m, true);
+PAGES.myorders = async m => {
+  const rows = await api('/orders');
+  m.innerHTML = page('My orders', 'Track every order from approval to delivery', '<a class="btn p" href="#/neworder">+ Place order</a>') +
+    `<div class="mlist">${rows.map(o => `<div class="mcard"><div class="row" style="justify-content:space-between"><b>${o.no}</b><span class="pill ${o.status}">${o.status}</span></div><div class="small mut">${dt(o.day)}</div>
+      <div class="small" style="margin:6px 0">${o.items.map(i => `${i.qty} × ${esc(i.name)}`).join('<br>')}${o.vehicle ? `<div class="mut">🚚 ${esc(o.vehicle)}</div>` : ''}</div>
+      <div class="row" style="justify-content:space-between"><b>${rs(o.total)}</b>${o.status === 'pending' ? `<button class="btn sm r" onclick="cancelMine(${o.id})">Cancel</button>` : ''}</div></div>`).join('') || '<div class="card mut">No orders yet</div>'}</div>
+    <div class="card dtable"><div class="tw"><table><tr><th>Order</th><th>Items</th><th class="n">Amount</th><th>Status</th><th></th></tr>
+    ${rows.map(o => `<tr><td><b>${o.no}</b><div class="small mut">${dt(o.day)}</div></td><td class="small">${o.items.map(i => `${i.qty} × ${esc(i.name)}`).join('<br>')}${o.vehicle ? `<div class="mut">🚚 ${esc(o.vehicle)}</div>` : ''}</td><td class="n b">${rs(o.total)}</td><td><span class="pill ${o.status}">${o.status}</span></td>
+    <td class="n">${o.status === 'pending' ? `<button class="btn sm r" onclick="cancelMine(${o.id})">Cancel</button>` : ''}</td></tr>`).join('') || '<tr><td colspan=5 class="mut">No orders yet</td></tr>'}</table></div></div>`;
+};
+window.cancelMine = async id => { if (!confirm('Cancel this order?')) return; try { await api(`/orders/${id}/status`, { body: { status: 'cancelled' } }); toast('Cancelled'); route(); } catch (e) { toast(e.message, true); } };
+
+// ---------- boot ----------
+async function boot() {
+  try { ME = await api('/me'); } catch { return renderLogin(); }
+  shell(); route();
+}
+boot();

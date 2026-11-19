@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: ro-plant-demo
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPERADMIN_PASSWORD
+        sync: false
+      - key: NODE_VERSION
+        value: "20"
