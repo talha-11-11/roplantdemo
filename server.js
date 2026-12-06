@@ -67,6 +67,12 @@ CREATE TABLE IF NOT EXISTS suppliers (id serial PRIMARY KEY, name text NOT NULL,
 CREATE TABLE IF NOT EXISTS purchases (id serial PRIMARY KEY, supplier_id int REFERENCES suppliers(id), day date NOT NULL, material_id int REFERENCES materials(id),
   qty numeric NOT NULL, rate numeric NOT NULL, amount int NOT NULL, note text);
 CREATE TABLE IF NOT EXISTS supplier_payments (id serial PRIMARY KEY, supplier_id int REFERENCES suppliers(id), day date NOT NULL, amount int NOT NULL, method text, note text);
+CREATE TABLE IF NOT EXISTS customers (id serial PRIMARY KEY, name text NOT NULL, phone text, address text, area text, rider_id int REFERENCES users(id),
+  product_id int REFERENCES products(id), qty int DEFAULT 1, rate int DEFAULT 0, schedule text DEFAULT 'daily', weekday int, opening int DEFAULT 0, active boolean DEFAULT true, created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS deliveries (id serial PRIMARY KEY, customer_id int REFERENCES customers(id) ON DELETE CASCADE, day date NOT NULL, product_id int REFERENCES products(id),
+  qty int NOT NULL DEFAULT 0, empties int DEFAULT 0, rate int DEFAULT 0, amount int DEFAULT 0, rider_name text, created_at timestamptz DEFAULT now());
+CREATE INDEX IF NOT EXISTS deliveries_cust ON deliveries(customer_id, day);
+CREATE TABLE IF NOT EXISTS cust_payments (id serial PRIMARY KEY, customer_id int REFERENCES customers(id) ON DELETE CASCADE, day date NOT NULL, amount int NOT NULL, method text, note text, user_name text, created_at timestamptz DEFAULT now());
 CREATE TABLE IF NOT EXISTS expenses (id serial PRIMARY KEY, day date NOT NULL, category text NOT NULL, amount int NOT NULL, method text DEFAULT 'Cash', note text, user_name text);
 `;
 
@@ -215,7 +221,7 @@ async function seed(c) {
     // expenses
     if (R() < 0.7) await c.query("INSERT INTO expenses (day,category,amount,method,note,user_name) VALUES ($1,$2,$3,'Cash',$4,'accounts')", [day, pick(cats), ri(15, 80) * 100, 'Daily expense']);
     if (day.endsWith('-05') || k === 0) await c.query("INSERT INTO expenses (day,category,amount,method,note,user_name) VALUES ($1,'Electricity (WAPDA/FESCO)',160000,'Bank transfer','Monthly bill','accounts')", [day]);
-    if (day.endsWith('-01')) await c.query("INSERT INTO expenses (day,category,amount,method,note,user_name) VALUES ($1,'Salaries',350000,'Cash','Staff salaries','accounts')", [day]);
+    if (day.endsWith('-01') || (k === 0 && !day.endsWith('-01'))) await c.query("INSERT INTO expenses (day,category,amount,method,note,user_name) VALUES ($1,'Salaries',350000,'Cash','Staff salaries','accounts')", [day]);
     if (day.endsWith('-12')) await c.query("INSERT INTO expenses (day,category,amount,method,note,user_name) VALUES ($1,'RO membranes & filters',68000,'Cash','Sediment + carbon filters, 2 membranes','accounts')", [day]);
     // material purchases
     if (k % 6 === 1) {
@@ -238,6 +244,8 @@ async function migrate() {
   await pool.query(SCHEMA);
   const n = (await q('SELECT count(*)::int n FROM users'))[0].n;
   if (!n) { await tx(seed); console.log('Demo data loaded'); }
+  const hc = (await q('SELECT count(*)::int n FROM customers'))[0].n;
+  if (!hc && !(await q("SELECT 1 FROM settings WHERE key='home_seeded'")).length) { await tx(async c => { await seedHome(c); await c.query("INSERT INTO settings VALUES ('home_seeded','1') ON CONFLICT DO NOTHING"); }); console.log('Home delivery demo data loaded'); }
   else if (process.env.SUPERADMIN_PASSWORD) await q("UPDATE users SET pass_hash=$1 WHERE username='pokitbio'", [hash(process.env.SUPERADMIN_PASSWORD)]);
   console.log('Database ready');
 }
@@ -264,9 +272,10 @@ async function auth(req, res, next) {
 const ROLES = {
   production: ['production', 'inventory.view', 'sensors'],
   store: ['inventory', 'inventory.view', 'dispatch', 'orders.view', 'production.view', 'sensors'],
-  sales: ['orders', 'orders.view', 'distributors', 'inventory.view'],
-  accounts: ['accounts', 'distributors', 'orders.view', 'reports', 'inventory.view', 'production.view'],
+  sales: ['orders', 'orders.view', 'distributors', 'inventory.view', 'home'],
+  accounts: ['accounts', 'distributors', 'orders.view', 'reports', 'inventory.view', 'production.view', 'home'],
   distributor: ['portal'],
+  rider: ['route'],
 };
 const can = (u, perm) => u.role === 'superadmin' || u.role === 'admin' || (ROLES[u.role] || []).includes(perm);
 const need = (...perms) => (req, res, next) => perms.some(p => can(req.user, p)) ? next() : res.status(403).json({ error: 'Your role cannot do this' });
@@ -299,15 +308,17 @@ app.use('/api', auth);
 app.get('/api/me', wrap(async req => {
   const settings = Object.fromEntries((await q('SELECT key,value FROM settings')).map(r => [r.key, r.value]));
   const u = req.user;
-  const perms = ['production', 'production.view', 'sensors', 'inventory', 'inventory.view', 'dispatch', 'orders', 'orders.view', 'distributors', 'accounts', 'reports', 'portal', 'admin'].filter(p => p === 'admin' ? ['admin', 'superadmin'].includes(u.role) : can(u, p) && !(p === 'portal' && u.role !== 'distributor'));
+  const perms = ['production', 'production.view', 'sensors', 'inventory', 'inventory.view', 'dispatch', 'orders', 'orders.view', 'distributors', 'home', 'accounts', 'reports', 'portal', 'route', 'admin'].filter(p => p === 'admin' ? ['admin', 'superadmin'].includes(u.role) : can(u, p) && !(p === 'portal' && u.role !== 'distributor') && !(p === 'route' && u.role !== 'rider'));
   const products = await q('SELECT * FROM products WHERE active ORDER BY sort,id');
+  if (u.role === 'rider') products.forEach(p => delete p.cost);
   if (u.role === 'distributor') {
     const rates = await q('SELECT product_id,price FROM distributor_rates WHERE distributor_id=$1', [u.distributor_id]);
     products.forEach(p => { const r = rates.find(x => x.product_id === p.id); if (r) p.price = r.price; delete p.cost; });
   }
   return { user: u, perms, settings, today: today(), products,
-    materials: u.role === 'distributor' ? [] : await q('SELECT * FROM materials WHERE active ORDER BY id'),
-    distributors: u.role === 'distributor' ? [] : await q('SELECT id,name,area,phone,credit_limit FROM distributors WHERE active ORDER BY name') };
+    materials: ['distributor', 'rider'].includes(u.role) ? [] : await q('SELECT * FROM materials WHERE active ORDER BY id'),
+    riders: ['distributor', 'rider'].includes(u.role) ? [] : await q("SELECT id,name FROM users WHERE role='rider' AND active ORDER BY name"),
+    distributors: ['distributor', 'rider'].includes(u.role) ? [] : await q('SELECT id,name,area,phone,credit_limit FROM distributors WHERE active ORDER BY name') };
 }));
 
 // ---------- stock helpers ----------
@@ -339,7 +350,7 @@ async function sensorSummary(from, to) {
 
 // ---------- dashboard ----------
 app.get('/api/dashboard', wrap(async req => {
-  if (req.user.role === 'distributor') throw new Bad('Not available', 403);
+  if (['distributor', 'rider'].includes(req.user.role)) throw new Bad('Not available', 403);
   const T = today(), M0 = T.slice(0, 8) + '01', from14 = addDays(T, -13);
   const [prodToday, dispToday, ordCounts, salesT, salesM, recvT, recvM, expT, expM, recv, ps, ms, prods, mats, sensors, chartP, chartS, top, empt] = await Promise.all([
     q('SELECT product_id, sum(qty) q FROM batches WHERE day=$1 GROUP BY product_id', [T]),
@@ -360,16 +371,28 @@ app.get('/api/dashboard', wrap(async req => {
     q('SELECT d.id,d.name,d.area,d.credit_limit, sum(l.debit-l.credit) bal FROM ledger l JOIN distributors d ON d.id=l.distributor_id GROUP BY d.id ORDER BY bal DESC LIMIT 5'),
     q('SELECT coalesce(sum(given-returned),0) v FROM empties'),
   ]);
+  const [homeT, homeM, homeRecvT, homeRecvM, homeDisp, homeChart, homeCount, homeEmp] = await Promise.all([
+    q('SELECT coalesce(sum(amount),0) v, coalesce(sum(qty),0) n, count(DISTINCT customer_id)::int c FROM deliveries WHERE day=$1', [T]),
+    q('SELECT coalesce(sum(amount),0) v FROM deliveries WHERE day>=$1', [M0]),
+    q('SELECT coalesce(sum(amount),0) v FROM cust_payments WHERE day=$1', [T]),
+    q('SELECT coalesce(sum(amount),0) v FROM cust_payments WHERE day>=$1', [M0]),
+    q('SELECT product_id, sum(qty) q FROM deliveries WHERE day=$1 GROUP BY product_id', [T]),
+    q('SELECT day, sum(amount) v FROM deliveries WHERE day>=$1 GROUP BY day', [from14]),
+    q('SELECT count(*)::int n FROM customers WHERE active'),
+    q('SELECT coalesce(sum(d.qty)-sum(d.empties),0) v FROM deliveries d JOIN products p ON p.id=d.product_id WHERE p.returnable'),
+  ]);
+  const cb = await custBalances(), homeDue = Object.values(cb).reduce((s, v) => s + Math.max(0, v), 0);
   const metered = await q("SELECT r.day, sum(r.litres) l FROM readings r JOIN devices d ON d.id=r.device_id WHERE d.kind='flow' AND r.day>=$1 GROUP BY r.day ORDER BY r.day", [from14]);
   const days = []; for (let i = 0; i < 14; i++) days.push(addDays(from14, i));
   return {
     today: T,
-    products: prods.map(p => ({ id: p.id, name: p.name, unit: p.unit, stock: ps[p.id] || 0, low: p.low_stock, produced: prodToday.find(x => x.product_id === p.id)?.q || 0, dispatched: dispToday.find(x => x.product_id === p.id)?.q || 0 })),
+    products: prods.map(p => ({ id: p.id, name: p.name, unit: p.unit, stock: ps[p.id] || 0, low: p.low_stock, produced: prodToday.find(x => x.product_id === p.id)?.q || 0, dispatched: dispToday.find(x => x.product_id === p.id)?.q || 0, home: homeDisp.find(x => x.product_id === p.id)?.q || 0 })),
     lowMaterials: mats.map(m => ({ ...m, stock: ms[m.id] || 0 })).filter(m => m.stock <= m.reorder),
     orders: Object.fromEntries(ordCounts.map(r => [r.status, r.n])),
-    money: { salesToday: salesT[0].v, salesMonth: salesM[0].v, recvToday: recvT[0].v, recvMonth: recvM[0].v, expToday: expT[0].v, expMonth: expM[0].v, receivable: recv[0].v },
+    money: { salesToday: salesT[0].v + homeT[0].v, salesMonth: salesM[0].v + homeM[0].v, distToday: salesT[0].v, homeToday: homeT[0].v, recvToday: recvT[0].v + homeRecvT[0].v, recvMonth: recvM[0].v + homeRecvM[0].v, expToday: expT[0].v, expMonth: expM[0].v, receivable: recv[0].v, homeDue },
+    home: { customers: homeCount[0].n, servedToday: homeT[0].c, qtyToday: homeT[0].n, empties: homeEmp[0].v },
     sensors, top, empties: empt[0].v,
-    chart: days.map(d => ({ day: d, logged: num(chartP.find(x => x.day === d)?.l), metered: num(metered.find(x => x.day === d)?.l), sales: num(chartS.find(x => x.day === d)?.v) })),
+    chart: days.map(d => ({ day: d, logged: num(chartP.find(x => x.day === d)?.l), metered: num(metered.find(x => x.day === d)?.l), sales: num(chartS.find(x => x.day === d)?.v), home: num(homeChart.find(x => x.day === d)?.v) })),
   };
 }));
 
@@ -589,7 +612,8 @@ app.get('/api/accounts', need('accounts'), wrap(async req => {
     q('SELECT category, sum(amount) v FROM expenses WHERE day BETWEEN $1 AND $2 GROUP BY category ORDER BY v DESC', [from, to]),
     q("SELECT l.*, d.name distributor FROM ledger l JOIN distributors d ON d.id=l.distributor_id WHERE kind='payment' ORDER BY l.day DESC, l.id DESC LIMIT 40"),
   ]);
-  const book = [...recv.map(r => ({ ...r, in: r.amount, out: 0 })), ...exp.map(r => ({ ...r, in: 0, out: r.amount, what: r.what || 'Expense' })), ...supPay.map(r => ({ ...r, in: 0, out: r.amount }))]
+  const homeRecv = await q("SELECT p.day, p.amount, p.method, c.name who, 'Home customer · ' || coalesce(p.user_name,'') what FROM cust_payments p JOIN customers c ON c.id=p.customer_id WHERE p.day BETWEEN $1 AND $2", [from, to]);
+  const book = [...recv.map(r => ({ ...r, in: r.amount, out: 0 })), ...homeRecv.map(r => ({ ...r, in: r.amount, out: 0 })), ...exp.map(r => ({ ...r, in: 0, out: r.amount, what: r.what || 'Expense' })), ...supPay.map(r => ({ ...r, in: 0, out: r.amount }))]
     .sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0);
   let run = 0; book.forEach(r => { run += r.in - r.out; r.balance = run; });
   const byMethod = {}; book.forEach(r => { const m = r.method || 'Cash'; byMethod[m] = (byMethod[m] || 0) + r.in - r.out; });
@@ -612,9 +636,158 @@ app.get('/api/reports', need('reports'), wrap(async req => {
     sensorSummary(from, to),
     q("SELECT coalesce(sum(credit),0) v FROM ledger WHERE kind='payment' AND day BETWEEN $1 AND $2", [from, to]),
   ]);
+  const homeP = await q('SELECT p.name, p.unit, p.cost, sum(d.qty) qty, sum(d.amount) amount FROM deliveries d JOIN products p ON p.id=d.product_id WHERE d.day BETWEEN $1 AND $2 GROUP BY p.id ORDER BY p.sort', [from, to]);
+  const homeR = await q('SELECT u.name rider, count(DISTINCT d.customer_id)::int customers, sum(d.qty) qty, sum(d.amount) amount FROM deliveries d JOIN customers c ON c.id=d.customer_id LEFT JOIN users u ON u.id=c.rider_id WHERE d.day BETWEEN $1 AND $2 GROUP BY u.name ORDER BY amount DESC', [from, to]);
+  const homeRecv = (await q('SELECT coalesce(sum(amount),0) v FROM cust_payments WHERE day BETWEEN $1 AND $2', [from, to]))[0].v;
+  const distSales = byProduct.reduce((s, r) => s + r.amount, 0), homeSales = homeP.reduce((s, r) => s + r.amount, 0);
+  for (const h of homeP) { const x = byProduct.find(b => b.name === h.name); if (x) { x.qty += h.qty; x.amount += h.amount; x.home_qty = h.qty; } else byProduct.push({ ...h, home_qty: h.qty }); }
   const sales = byProduct.reduce((s, r) => s + r.amount, 0), cogs = byProduct.reduce((s, r) => s + r.qty * r.cost, 0), expenses = exp.reduce((s, r) => s + r.v, 0);
-  return { month, from, to, byProduct, byDist, prod, exp, purchases: purch[0].v, sensors: sens, received: recv[0].v, pl: { sales, cogs, gross: sales - cogs, expenses, net: sales - cogs - expenses } };
+  return { month, from, to, byProduct, byDist, homeR, channels: { distributors: distSales, home: homeSales }, prod, exp, purchases: purch[0].v, sensors: sens, received: recv[0].v + homeRecv, pl: { sales, cogs, gross: sales - cogs, expenses, net: sales - cogs - expenses } };
 }));
+
+// ---------- home delivery (door-to-door customers + riders) ----------
+const DAY0 = Date.UTC(2026, 0, 1);
+const dayNo = d => Math.round((Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10)) - DAY0) / 864e5);
+function isDue(c, day) {
+  if (c.schedule === 'daily') return true;
+  if (c.schedule === 'alt') return (dayNo(day) + c.id) % 2 === 0;
+  if (c.schedule === 'weekly') return new Date(day + 'T00:00:00Z').getUTCDay() === +c.weekday;
+  return false; // on call
+}
+const monthRange = m => { const from = m + '-01'; return [from, addDays(addDays(from, 32).slice(0, 8) + '01', -1)]; };
+async function custBalances(c = pool) {
+  return Object.fromEntries((await c.query(`SELECT c.id, c.opening + coalesce((SELECT sum(amount) FROM deliveries WHERE customer_id=c.id),0) - coalesce((SELECT sum(amount) FROM cust_payments WHERE customer_id=c.id),0) b FROM customers c`)).rows.map(r => [r.id, num(r.b)]));
+}
+async function custOf(req, id) {
+  const c = (await q('SELECT * FROM customers WHERE id=$1', [id]))[0]; if (!c) throw new Bad('Customer not found', 404);
+  if (req.user.role === 'rider' && c.rider_id !== req.user.id) throw new Bad('This customer is not on your route', 403);
+  return c;
+}
+app.get('/api/home', need('home', 'route'), wrap(async req => {
+  const day = req.query.day || today(), M0 = day.slice(0, 8) + '01', rider = req.user.role === 'rider';
+  const p = [day, M0]; let w = '';
+  if (rider) { p.push(req.user.id); w = 'WHERE c.rider_id=$3'; }
+  const custs = await q(`SELECT c.*, u.name rider, pr.name product, pr.returnable,
+      coalesce((SELECT sum(qty) FROM deliveries WHERE customer_id=c.id AND day=$1),0) today_qty,
+      (SELECT max(id) FROM deliveries WHERE customer_id=c.id AND day=$1) today_id,
+      coalesce((SELECT sum(qty) FROM deliveries WHERE customer_id=c.id AND day>=$2 AND day<=$1),0) month_qty,
+      coalesce((SELECT sum(d.qty) - sum(d.empties) FROM deliveries d JOIN products x ON x.id=d.product_id WHERE customer_id=c.id AND x.returnable),0) empties_held,
+      (SELECT max(day) FROM deliveries WHERE customer_id=c.id) last_day
+    FROM customers c LEFT JOIN users u ON u.id=c.rider_id LEFT JOIN products pr ON pr.id=c.product_id ${w} ORDER BY c.area, c.name`, p);
+  const bal = await custBalances();
+  custs.forEach(c => { c.balance = bal[c.id] || 0; c.due = c.active && isDue(c, day); });
+  const riders = rider ? [] : await q("SELECT id, name FROM users WHERE role='rider' AND active ORDER BY name");
+  const cash = await q(`SELECT user_name, method, sum(amount) v FROM cust_payments WHERE day=$1 ${rider ? 'AND user_name=$2' : ''} GROUP BY user_name, method`, rider ? [day, req.user.name] : [day]);
+  const dl = await q(`SELECT d.*, c.name customer, c.area, p.name product FROM deliveries d JOIN customers c ON c.id=d.customer_id JOIN products p ON p.id=d.product_id WHERE d.day=$1 ${rider ? 'AND c.rider_id=$2' : ''} ORDER BY d.id DESC`, rider ? [day, req.user.id] : [day]);
+  return { day, customers: custs, riders, cash, deliveries: dl };
+}));
+app.post('/api/customers', need('home', 'route'), wrap(async req => {
+  const b = req.body; if (!b.name) throw new Bad('Customer name is required');
+  const rider = req.user.role === 'rider' ? req.user.id : (b.rider_id ? +b.rider_id : null);
+  const vals = [b.name, b.phone || null, b.address || null, b.area || null, rider, +b.product_id || 1, Math.max(1, int(b.qty) || 1), int(b.rate), b.schedule || 'daily', b.weekday === '' || b.weekday == null ? null : int(b.weekday)];
+  if (b.id) {
+    if (req.user.role === 'rider') await custOf(req, b.id);
+    await q('UPDATE customers SET name=$1,phone=$2,address=$3,area=$4,rider_id=$5,product_id=$6,qty=$7,rate=$8,schedule=$9,weekday=$10,active=$11 WHERE id=$12', [...vals, b.active !== false && b.active !== '0', b.id]);
+    return { ok: true, id: b.id };
+  }
+  const r = (await q('INSERT INTO customers (name,phone,address,area,rider_id,product_id,qty,rate,schedule,weekday,opening) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id', [...vals, int(b.opening)]))[0];
+  return { ok: true, id: r.id };
+}));
+app.get('/api/customers/:id', need('home', 'route'), wrap(async req => {
+  const c = await custOf(req, +req.params.id);
+  const month = req.query.month || today().slice(0, 7), [from, to] = monthRange(month);
+  const prev = (await q(`SELECT $2::int + coalesce((SELECT sum(amount) FROM deliveries WHERE customer_id=$1 AND day<$3),0) - coalesce((SELECT sum(amount) FROM cust_payments WHERE customer_id=$1 AND day<$3),0) v`, [c.id, c.opening, from]))[0].v;
+  const dels = await q('SELECT d.*, p.name product, p.returnable FROM deliveries d JOIN products p ON p.id=d.product_id WHERE customer_id=$1 AND day BETWEEN $2 AND $3 ORDER BY day, id', [c.id, from, to]);
+  const pays = await q('SELECT * FROM cust_payments WHERE customer_id=$1 AND day BETWEEN $2 AND $3 ORDER BY day, id', [c.id, from, to]);
+  const rider = c.rider_id ? (await q('SELECT name FROM users WHERE id=$1', [c.rider_id]))[0]?.name : null;
+  const product = (await q('SELECT name, returnable FROM products WHERE id=$1', [c.product_id]))[0];
+  const bill = dels.reduce((s, d) => s + d.amount, 0), paid = pays.reduce((s, x) => s + x.amount, 0);
+  const balance = (await custBalances())[c.id] || 0;
+  const held = (await q('SELECT coalesce(sum(d.qty)-sum(d.empties),0) v FROM deliveries d JOIN products x ON x.id=d.product_id WHERE customer_id=$1 AND x.returnable', [c.id]))[0].v;
+  return { ...c, rider, product: product?.name, returnable: product?.returnable, month, from, to, previous: prev, deliveries: dels, payments: pays, bill, paid, closing: prev + bill - paid, balance, empties_held: held, month_qty: dels.reduce((s, d) => s + d.qty, 0), usual_qty: c.qty };
+}));
+app.post('/api/deliveries', need('home', 'route'), wrap(async req => {
+  const b = req.body, c = await custOf(req, +b.customer_id), qty = int(b.qty), day = b.day || today();
+  if (qty <= 0 && !int(b.empties) && !int(b.cash)) throw new Bad('Enter quantity');
+  const pid = +b.product_id || c.product_id;
+  return tx(async cx => {
+    let id = null;
+    if (qty > 0) {
+      const ps = await productStock(cx);
+      if ((ps[pid] || 0) < qty) throw new Bad(`Not enough stock at the plant (${ps[pid] || 0} left)`);
+      const rate = pid === c.product_id && c.rate ? c.rate : (await cx.query('SELECT price FROM products WHERE id=$1', [pid])).rows[0].price;
+      id = (await cx.query('INSERT INTO deliveries (customer_id,day,product_id,qty,empties,rate,amount,rider_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id', [c.id, day, pid, qty, int(b.empties), rate, rate * qty, req.user.name])).rows[0].id;
+      await cx.query("INSERT INTO stock_moves (day,item_type,item_id,qty,reason,ref,user_name) VALUES ($1,'product',$2,$3,'Home delivery',$4,$5)", [day, pid, -qty, 'HD-' + id, req.user.name]);
+    } else if (int(b.empties)) {
+      id = (await cx.query('INSERT INTO deliveries (customer_id,day,product_id,qty,empties,rate,amount,rider_name) VALUES ($1,$2,$3,0,$4,0,0,$5) RETURNING id', [c.id, day, pid, int(b.empties), req.user.name])).rows[0].id;
+    }
+    if (int(b.cash) > 0) await cx.query('INSERT INTO cust_payments (customer_id,day,amount,method,note,user_name) VALUES ($1,$2,$3,$4,$5,$6)', [c.id, day, int(b.cash), b.method || 'Cash', 'Collected on delivery', req.user.name]);
+    const bal = (await custBalances(cx))[c.id] || 0;
+    const mq = (await cx.query('SELECT coalesce(sum(qty),0)::int v FROM deliveries WHERE customer_id=$1 AND day>=$2', [c.id, day.slice(0, 8) + '01'])).rows[0].v;
+    const held = (await cx.query('SELECT coalesce(sum(d.qty)-sum(d.empties),0)::int v FROM deliveries d JOIN products x ON x.id=d.product_id WHERE customer_id=$1 AND x.returnable', [c.id])).rows[0].v;
+    const pname = (await cx.query('SELECT name FROM products WHERE id=$1', [pid])).rows[0].name;
+    return { ok: true, id, balance: bal, month_qty: mq, empties_held: held, product: pname, customer: { name: c.name, phone: c.phone } };
+  });
+}));
+app.delete('/api/deliveries/:id', need('home', 'route'), wrap(async req => {
+  const d = (await q('SELECT * FROM deliveries WHERE id=$1', [req.params.id]))[0]; if (!d) throw new Bad('Not found', 404);
+  await custOf(req, d.customer_id);
+  if (req.user.role === 'rider' && d.day !== today()) throw new Bad('Riders can only undo today’s entries');
+  await tx(async cx => {
+    await cx.query("DELETE FROM stock_moves WHERE ref=$1", ['HD-' + d.id]);
+    await cx.query('DELETE FROM deliveries WHERE id=$1', [d.id]);
+  });
+}));
+app.post('/api/cust-payments', need('home', 'route', 'accounts'), wrap(async req => {
+  const b = req.body, c = await custOf(req, +b.customer_id);
+  if (int(b.amount) <= 0) throw new Bad('Enter amount');
+  await q('INSERT INTO cust_payments (customer_id,day,amount,method,note,user_name) VALUES ($1,$2,$3,$4,$5,$6)', [c.id, b.day || today(), int(b.amount), b.method || 'Cash', b.note || null, req.user.name]);
+}));
+
+async function seedHome(c) {
+  const R = rng(7), ri = (a, b) => a + Math.floor(R() * (b - a + 1)), pick = a => a[Math.floor(R() * a.length)];
+  const T = today(), start = addDays(T, -29);
+  for (const u of [['Kashif (Rider)', 'rider', 'rider123'], ['Usman (Rider)', 'rider2', 'rider123']])
+    await c.query("INSERT INTO users (name,username,pass_hash,role) VALUES ($1,$2,$3,'rider') ON CONFLICT (username) DO NOTHING", [u[0], u[1], hash(u[2])]);
+  const r1 = (await c.query("SELECT id FROM users WHERE username='rider'")).rows[0].id, r2 = (await c.query("SELECT id FROM users WHERE username='rider2'")).rows[0].id;
+  const names = ['Dr. Saleem', 'Khan Sahab', 'Al-Noor Clinic', 'Bismillah Bakers', 'Mrs. Farah Naz', 'Ahmad Marbles (office)', 'Haji Rafique', 'Rana Imtiaz', 'City School (staff room)', 'Sheikh Waseem', 'Malik Arshad', 'Chaudhry Tariq',
+    'Madina Pharmacy', 'Prof. Nadeem', 'Mrs. Ayesha', 'Fresh Mart', 'Qureshi House', 'Hafiz Junaid', 'Javed Electronics', 'Butt Karahi', 'Mian Shahid', 'Kiran Beauty Salon', 'Abdul Ghafoor', 'Zahid Textile (office)'];
+  const areas = [['Canal Road', r1], ['Kohinoor City', r1], ['Madina Town', r2], ['Susan Road', r2]];
+  for (let i = 0; i < names.length; i++) {
+    const [area, rid] = areas[i % 4], disp = R() < 0.72, sch = R() < 0.6 ? 'daily' : R() < 0.6 ? 'alt' : 'weekly';
+    await c.query('INSERT INTO customers (name,phone,address,area,rider_id,product_id,qty,rate,schedule,weekday,opening,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, now() - interval \'45 days\')',
+      [names[i], '03' + ri(0, 4) + ri(0, 9) + String(ri(1000000, 9999999)), `House ${ri(2, 280)}, Street ${ri(1, 30)}, ${area}`, area, rid, disp ? 1 : 2, R() < 0.3 ? 2 : 1, disp ? pick([150, 160, 160]) : 80, sch, sch === 'weekly' ? ri(1, 6) : null, ri(0, 4) * 1000]);
+  }
+  const custs = (await c.query('SELECT * FROM customers ORDER BY id')).rows;
+  const style = Object.fromEntries(custs.map(x => [x.id, R() < 0.55 ? 'monthly' : 'cash']));
+  const owe = {};
+  for (let k = 0; k < 30; k++) {
+    const day = addDays(start, k), isToday = day === T, perProd = {};
+    for (const cu of custs) {
+      if (!isDue(cu, day) || (isToday && R() < 0.55) || R() < 0.05) continue;
+      const qty = Math.max(1, cu.qty + (R() < 0.12 ? 1 : 0)), empties = cu.product_id === 1 ? Math.max(0, qty - (R() < 0.08 ? 1 : 0)) : 0;
+      const who = cu.rider_id === r1 ? 'Kashif (Rider)' : 'Usman (Rider)';
+      await c.query('INSERT INTO deliveries (customer_id,day,product_id,qty,empties,rate,amount,rider_name,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+        [cu.id, day, cu.product_id, qty, empties, cu.rate, cu.rate * qty, who, new Date(day + 'T' + String(ri(8, 13)).padStart(2, '0') + ':' + String(ri(0, 59)).padStart(2, '0') + ':00+05:00')]);
+      perProd[cu.product_id] = (perProd[cu.product_id] || 0) + qty;
+      owe[cu.id] = (owe[cu.id] || 0) + cu.rate * qty;
+      if (style[cu.id] === 'cash' && R() < 0.8) { await c.query("INSERT INTO cust_payments (customer_id,day,amount,method,note,user_name) VALUES ($1,$2,$3,'Cash','Collected on delivery',$4)", [cu.id, day, cu.rate * qty, who]); owe[cu.id] -= cu.rate * qty; }
+    }
+    for (const [pid, qn] of Object.entries(perProd)) await c.query("INSERT INTO stock_moves (day,item_type,item_id,qty,reason,ref,user_name) VALUES ($1,'product',$2,$3,'Home delivery',$4,'riders')", [day, +pid, -qn, 'HD-' + day]);
+    const dom = +day.slice(8);
+    if (dom >= 2 && dom <= 6) for (const cu of custs) if (style[cu.id] === 'monthly' && (cu.id % 5) + 2 === dom && owe[cu.id] > 0) {
+      const amt = Math.round((owe[cu.id] + cu.opening) * (R() < 0.8 ? 1 : 0.5) / 10) * 10;
+      await c.query('INSERT INTO cust_payments (customer_id,day,amount,method,note,user_name) VALUES ($1,$2,$3,$4,$5,$6)', [cu.id, day, amt, pick(['Cash', 'JazzCash', 'Easypaisa', 'Bank transfer']), 'Monthly bill', 'accounts']);
+      owe[cu.id] = 0; cu.opening = 0;
+    }
+  }
+  // keep demo stock healthy: top up opening stock where home + distributor sales used it up
+  const ps = await productStock(c);
+  for (const p of (await c.query('SELECT id, low_stock FROM products')).rows) {
+    const need = p.low_stock * 3 - (ps[p.id] || 0);
+    if (need > 0) await c.query("UPDATE stock_moves SET qty = qty + $1 WHERE id = (SELECT min(id) FROM stock_moves WHERE item_type='product' AND item_id=$2 AND ref='OPEN')", [need, p.id]);
+  }
+}
 
 // ---------- distributor portal ----------
 app.get('/api/portal', need('portal'), wrap(async req => {
@@ -660,7 +833,7 @@ app.put('/api/settings', need('admin'), wrap(async req => {
   for (const k of ['company', 'city', 'phone']) if (req.body[k] !== undefined) await q('INSERT INTO settings VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2', [k, String(req.body[k])]);
 }));
 app.post('/api/demo/reset', need('admin'), wrap(async () => {
-  await pool.query('DROP TABLE IF EXISTS sessions, users, ledger, empties, order_items, orders, readings, devices, batches, stock_moves, distributor_rates, bom, purchases, supplier_payments, suppliers, expenses, materials, products, distributors, settings CASCADE');
+  await pool.query('DROP TABLE IF EXISTS cust_payments, deliveries, customers, sessions, users, ledger, empties, order_items, orders, readings, devices, batches, stock_moves, distributor_rates, bom, purchases, supplier_payments, suppliers, expenses, materials, products, distributors, settings CASCADE');
   await migrate();
 }));
 

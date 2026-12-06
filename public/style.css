@@ -93,3 +93,11 @@ pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
 .mlist{display:none}.mcard{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
 .demo-logins button{white-space:normal;line-height:1.3}
 @media (max-width:760px){.mlist{display:block}.dtable{display:none}.mcard .btn.sm{padding:7px 10px}.card table.ledger,.tw table{min-width:480px}}
+
+.cust.done{background:#f6fdf8;border-color:#bbf7d0}
+.cgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:0 12px}.cgrid>.small{grid-column:1/-1}
+.stepper{display:flex;gap:6px}.stepper button{width:42px;border:1px solid #cbd5e1;background:#f8fafc;border-radius:9px;font-size:18px;cursor:pointer}.stepper input{text-align:center}
+#rl .mcard,.cgrid .mcard{display:block}
+@media (max-width:760px){.cgrid{display:block}}
+@media (max-width:760px){.hide-m{display:none}.billt table{min-width:0!important}.billt td,.billt th{font-size:13px}}
+.dbtn{font-weight:600;padding:8px 12px!important}
