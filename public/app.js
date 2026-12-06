@@ -75,7 +75,8 @@ function shell() {
   const navs = NAV.filter(n => n[3]());
   $('#app').innerHTML = `<div class="shell"><aside class="side" id="side">
     <div class="brand">${ME.settings.logo ? `<img class="blogo" src="${ME.settings.logo}" alt="">` : '<div class="drop">💧</div>'}<div><b>${esc(ME.settings.company || 'RO Plant Demo')}</b><small>Production · Stock · Distributors</small></div></div>
-    <nav class="nav">${navs.map(n => `<a href="#/${n[0]}" data-r="${n[0]}"><span class="ic">${n[1]}</span>${n[2]}</a>`).join('')}</nav>
+    <nav class="nav">${navs.map(n => `<a href="#/${n[0]}" data-r="${n[0]}"><span class="ic">${n[1]}</span>${n[2]}</a>`).join('')}
+      ${canAI() ? aiMenu() : ''}</nav>
     <div class="who"><b>${esc(ME.user.name)}</b>${ROLE_NAME[ME.user.role] || ME.user.role}<div style="margin-top:8px"><a href="#" id="lo" style="color:#93c5fd">Log out</a></div>
     <div class="pb">Powered by <b style="color:#fff">PokitBio</b><br>WhatsApp +92 339 6886174</div></div></aside>
     <main class="main" id="main"></main></div><div class="backdrop hidden" id="bd" onclick="toggleMenu(false)"></div>`;
@@ -90,6 +91,8 @@ async function route() {
   clearInterval(timer); window._paint = null;
   const [r, arg] = (location.hash.replace(/^#\//, '') || '').split('/');
   const allowed = NAV.filter(n => n[3]()).map(n => n[0]);
+  if (canAI()) allowed.push('ai', 'aisummary', 'aisuggest');
+  if (['aisummary', 'aisuggest'].includes(r) && !aiOpen) { aiOpen = true; const sm = $('#aisub'); if (sm) sm.classList.add('open'); const c = $('#aichev'); if (c) c.textContent = '▾'; }
   const name = allowed.includes(r) || (r === 'distributor' && has('distributors')) || (r === 'customer' && (has('home') || has('route'))) ? r : allowed[0];
   document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.r === name || (name === 'distributor' && a.dataset.r === 'distributors') || (name === 'customer' && ['home', 'route'].includes(a.dataset.r))));
   toggleMenu(false);
@@ -134,8 +137,8 @@ PAGES.dashboard = async m => {
         ${d.products.map(p => `<tr><td>${esc(p.name)}<div class="small mut">${esc(p.unit)}</div></td><td class="n">${nf(p.produced)}</td><td class="n">${nf(p.dispatched)}</td><td class="n">${nf(p.home)}</td><td class="n b ${p.stock <= p.low ? 'red' : ''}">${nf(p.stock)}</td></tr>`).join('')}
       </table></div></div>
       <div class="card"><h3>Meters vs logged production (today) <a class="small" href="#/monitor">Details →</a></h3>
-        ${d.sensors.map(s => `<div style="margin-bottom:10px"><div class="row" style="justify-content:space-between"><span>${esc(s.name)}</span><span class="small ${s.variance !== null && Math.abs(s.variance) > 6 ? 'red b' : 'mut'}">${s.kind === 'camera' ? nf(s.fills) + ' tank fills' : nf(s.litres) + ' L metered'}${s.variance !== null && s.kind === 'flow' ? ' · ' + (s.variance >= 0 ? '+' : '') + nf(s.variance, 1) + '%' : ''}</span></div>
-        <div class="bar"><i style="width:${s.kind === 'camera' ? Math.min(100, s.fills * 12) : Math.min(100, s.logged_litres ? s.litres / s.logged_litres * 80 : 0)}%;background:${s.variance !== null && Math.abs(s.variance) > 6 ? '#dc2626' : s.kind === 'camera' ? '#38bdf8' : '#0b5cab'}"></i></div></div>`).join('')}
+        ${d.sensors.map(s => `<div style="margin-bottom:10px"><div class="row" style="justify-content:space-between"><span>${esc(s.name)}</span><span class="small ${s.variance !== null && Math.abs(s.variance) > 6 ? 'red b' : 'mut'}">${s.line === 'tank' ? nf(s.fills) + ' tank fills' : nf(s.litres) + ' L metered'}${s.variance !== null && s.kind === 'flow' ? ' · ' + (s.variance >= 0 ? '+' : '') + nf(s.variance, 1) + '%' : ''}</span></div>
+        <div class="bar"><i style="width:${s.line === 'tank' ? Math.min(100, s.fills * 12) : Math.min(100, s.logged_litres ? s.litres / s.logged_litres * 80 : 0)}%;background:${s.variance !== null && Math.abs(s.variance) > 6 ? '#dc2626' : s.line === 'tank' ? '#38bdf8' : '#0b5cab'}"></i></div></div>`).join('')}
         <div class="small mut">Bar = metered water vs litres in logged batches. Over 6% gap is flagged.</div></div>
     </div>
     <div class="grid g2" style="margin-top:14px">
@@ -148,7 +151,7 @@ PAGES.dashboard = async m => {
       <div class="card"><h3>Home delivery today <a class="small" href="#/home">Routes →</a></h3>
         <div class="grid g3 small"><div><div class="mut">Customers served</div><b style="font-size:18px">${d.home.servedToday} / ${d.home.customers}</b></div><div><div class="mut">Bottles delivered</div><b style="font-size:18px">${nf(d.home.qtyToday)}</b></div><div><div class="mut">Home customers due</div><b style="font-size:18px" class="red">${rs(d.money.homeDue)}</b></div></div>
         <h3 style="margin-top:16px">How the plant flows</h3>
-        <div class="flow"><b>RO treatment</b>→<b>Tank (camera counts fills)</b>→<b>Filling lines (flow meters)</b>→<b>Batch logged + QC</b>→<b>Finished stock</b>→<b>Distributor order → Dispatch</b><b>Home route → Rider delivers</b>→<b>Ledger, bills & payment</b></div>
+        <div class="flow"><b>RO treatment</b>→<b>Tank (level sensor counts fills)</b>→<b>Filling lines (flow meters)</b>→<b>Batch logged + QC</b>→<b>Finished stock</b>→<b>Distributor order → Dispatch</b><b>Home route → Rider delivers</b>→<b>Ledger, bills & payment</b></div>
         <p class="small mut" style="margin-top:12px">Raw material (preforms, caps, labels, shrink) is deducted automatically for every batch using each product’s recipe. Dispatch reduces finished stock, adds the bill to the distributor’s ledger, and tracks returnable 19 L cans.</p>
         <div class="grid g3 small" style="margin-top:8px"><div><div class="mut">Expenses today</div><b>${rs(d.money.expToday)}</b></div><div><div class="mut">Expenses month</div><b>${rs(d.money.expMonth)}</b></div><div><div class="mut">On the road</div><b>${ord.dispatched || 0} orders</b></div></div></div>
     </div>`;
@@ -160,14 +163,14 @@ PAGES.monitor = async (m, arg) => {
   const day = arg || ME.today;
   const load = async () => {
     const d = await api('/sensors?day=' + day);
-    const tank = d.summary.find(s => s.kind === 'camera');
+    const tank = d.summary.find(s => s.line === 'tank');
     const flows = d.summary.filter(s => s.kind === 'flow');
     const metered = flows.reduce((s, x) => s + x.litres, 0), logged = flows.reduce((s, x) => s + x.logged_litres, 0);
     const lastFill = d.recent.find(r => r.fills > 0);
     const level = tank ? Math.max(8, Math.min(95, 100 - ((Date.now() - new Date(lastFill?.ts || 0)) / 60000) * 2)) : 0;
-    m.innerHTML = page('Production Monitor', `Automatic production estimate from tank camera + line flow meters · ${dt(day)}`,
+    m.innerHTML = page('Production Monitor', `Automatic production estimate from tank level sensor + line flow meters · ${dt(day)}`,
       `<input type="date" value="${day}" style="width:auto" onchange="location.hash='#/monitor/'+this.value">${has('production') || has('sensors') ? '<button class="btn p" id="sim">▶ Simulate meter pulse</button>' : ''}`) +
-      `<div class="alert info">📡 Each filling line has a <b>flow meter</b> and the treated-water tank has a <b>camera / level sensor</b> that counts every fill. Devices send readings to the app over Wi-Fi. The app turns litres into an <b>estimated number of cans/cartons</b> and compares it with what staff logged — so unrecorded production or leakage shows up the same day.</div>
+      `<div class="alert info">📡 Each filling line has a <b>flow meter</b> and the treated-water tank has a <b>level sensor</b> that counts every fill. Devices send readings to the app over Wi-Fi. The app turns litres into an <b>estimated number of cans/cartons</b> and compares it with what staff logged — so unrecorded production or leakage shows up the same day.</div>
       <div class="grid g4">
         <div class="card kpi"><div class="l">Water treated (tank fills)</div><div class="v">${nf(tank?.litres || 0)} L</div><div class="s">${nf(tank?.fills || 0)} fills × ${nf(tank?.capacity_l || 0)} L</div></div>
         <div class="card kpi"><div class="l">Water packed (flow meters)</div><div class="v">${nf(metered)} L</div><div class="s">Logged in batches: ${nf(logged)} L</div></div>
@@ -175,7 +178,7 @@ PAGES.monitor = async (m, arg) => {
         <div class="card kpi"><div class="l">RO / process loss</div><div class="v">${tank?.litres ? nf(Math.max(0, (tank.litres - metered) / tank.litres * 100), 1) + '%' : '—'}</div><div class="s">Treated but not packed</div></div>
       </div>
       <div class="grid g2" style="margin-top:14px">
-        ${tank ? `<div class="sensor"><div class="hd"><div><b>${esc(tank.name)}</b><div class="small mut">Camera / level sensor · ${nf(tank.capacity_l)} L tank</div></div><span class="live ${Date.now() - new Date(tank.last) > 3 * 3600e3 ? 'off' : ''}">${Date.now() - new Date(tank.last) > 3 * 3600e3 ? 'idle' : 'LIVE'}</span></div>
+        ${tank ? `<div class="sensor"><div class="hd"><div><b>${esc(tank.name)}</b><div class="small mut">Level sensor · ${nf(tank.capacity_l)} L tank</div></div><span class="live ${Date.now() - new Date(tank.last) > 3 * 3600e3 ? 'off' : ''}">${Date.now() - new Date(tank.last) > 3 * 3600e3 ? 'idle' : 'LIVE'}</span></div>
           <div class="row" style="margin-top:12px;gap:18px"><div class="tank"><i style="height:${level}%"></i></div><div><div class="big">${nf(tank.fills)}</div><div class="mut small">fills today · last ${lastFill ? tm(lastFill.ts) : '—'}</div><div class="small" style="margin-top:6px">${nf(tank.litres)} L treated water</div></div></div></div>` : ''}
         ${flows.map(s => `<div class="sensor"><div class="hd"><div><b>${esc(s.name)}</b><div class="small mut">Flow meter · last reading ${ago(s.last)}</div></div><span class="live ${Date.now() - new Date(s.last) > 3 * 3600e3 ? 'off' : ''}">${Date.now() - new Date(s.last) > 3 * 3600e3 ? 'idle' : 'LIVE'}</span></div>
           <div class="row" style="margin-top:10px;justify-content:space-between"><div><div class="big">${nf(s.litres)} L</div><div class="small mut">metered · ${nf(s.readings)} readings</div></div>
@@ -189,11 +192,11 @@ PAGES.monitor = async (m, arg) => {
         <div class="card"><h3>Live readings feed</h3><div class="tw" style="max-height:330px;overflow:auto"><table><tr><th>Time</th><th>Device</th><th class="n">Reading</th></tr>
           ${d.recent.map(r => `<tr><td>${tm(r.ts)}</td><td>${esc(r.name)}${r.source === 'simulated' ? ' <span class="pill">sim</span>' : ''}</td><td class="n">${r.fills ? r.fills + ' fill' : nf(r.litres, 1) + ' L'}</td></tr>`).join('') || '<tr><td colspan=3 class="mut">No readings yet</td></tr>'}</table></div></div>
       </div>
-      ${d.keys.length ? `<div class="card" style="margin-top:14px"><h3>Connect a real meter or camera</h3>
-        <p class="small mut">Any Wi-Fi device (ESP32 + YF-S201 / industrial pulse flow meter, ultrasonic level sensor, or an IP camera running a fill-counter) sends one small message per reading:</p>
+      ${d.keys.length ? `<div class="card" style="margin-top:14px"><h3>Connect a real meter or level sensor</h3>
+        <p class="small mut">Any Wi-Fi device (ESP32 + YF-S201 / industrial pulse flow meter, ultrasonic level sensor, or a float switch on the tank) sends one small message per reading:</p>
         <pre>POST ${location.origin}/api/iot/&lt;device key&gt;
 {"litres": 18.9}      ← flow meter
-{"fills": 1}          ← tank camera / level sensor</pre>
+{"fills": 1}          ← tank level sensor</pre>
         <div class="small">Device keys: ${d.keys.map(k => `<code>${esc(k.api_key)}</code>`).join(' ')}</div></div>` : ''}`;
     const sim = $('#sim'); if (sim) sim.onclick = async () => { sim.disabled = true; try { const r = await api('/sensors/simulate', { body: {} }); toast('Received ' + r.out.length + ' readings'); await load(); } catch (e) { toast(e.message, true); } };
   };
@@ -495,11 +498,11 @@ PAGES.settings = async (m, arg) => {
     ${d.products.map(p => `<tr><td class="b">${esc(p.name)}${p.returnable ? ' <span class="pill">returnable</span>' : ''}</td><td>${esc(p.unit)}</td><td class="n">${nf(p.litres, 1)}</td><td class="n">${rs(p.price)}</td><td class="n">${rs(p.cost)}</td><td>${esc(p.line || '')}</td><td class="n"><button class="btn sm" onclick="prodForm(${p.id})">Edit</button></td></tr>`).join('')}</table></div>
     <div class="card" style="margin-top:14px"><h3>Raw materials <button class="btn sm p" onclick="matForm()">+ Add material</button></h3><table><tr><th>Name</th><th>Unit</th><th class="n">Reorder at</th><th class="n">Rate</th><th></th></tr>
     ${d.materials.map(x => `<tr><td>${esc(x.name)}</td><td>${esc(x.unit)}</td><td class="n">${nf(x.reorder)}</td><td class="n">${nf(x.cost, 2)}</td><td class="n"><button class="btn sm" onclick="matForm(${x.id})">Edit</button></td></tr>`).join('')}</table></div>`;
-  if (tab === 'devices') body = `<div class="card"><h3>Meters & cameras <button class="btn sm p" id="ndv">+ Add device</button></h3><table><tr><th>Device</th><th>Type</th><th>Line</th><th>Key</th><th>Last seen</th></tr>
-    ${d.devices.map(x => `<tr><td class="b">${esc(x.name)}</td><td>${x.kind === 'flow' ? 'Flow meter' : x.kind === 'camera' ? 'Camera fill counter' : 'Level sensor'}${x.capacity_l > 0 ? ` · ${nf(x.capacity_l)} L` : ''}</td><td>${esc(x.line)}</td><td><code>${esc(x.api_key)}</code></td><td>${ago(x.last_seen)}</td></tr>`).join('')}</table>
+  if (tab === 'devices') body = `<div class="card"><h3>Meters & sensors <button class="btn sm p" id="ndv">+ Add device</button></h3><table><tr><th>Device</th><th>Type</th><th>Line</th><th>Key</th><th>Last seen</th></tr>
+    ${d.devices.map(x => `<tr><td class="b">${esc(x.name)}</td><td>${x.kind === 'flow' ? 'Flow meter' : x.kind === 'level' ? 'Tank level sensor' : 'Level sensor'}${x.capacity_l > 0 ? ` · ${nf(x.capacity_l)} L` : ''}</td><td>${esc(x.line)}</td><td><code>${esc(x.api_key)}</code></td><td>${ago(x.last_seen)}</td></tr>`).join('')}</table>
     <p class="small mut">Line must match the product’s line (e.g. <code>can19</code>, <code>bottle</code>) so the app can convert litres into units. Use <code>tank</code> for the treated-water tank.</p></div>`;
   m.innerHTML = page('Settings', 'Company, logins, products, recipes and devices') +
-    `<div class="tabs">${[['company', 'Company'], ['users', 'Logins & roles'], ['products', 'Products & recipes'], ['devices', 'Meters & cameras']].map(t => `<a href="#/settings/${t[0]}" class="${tab === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>` + body;
+    `<div class="tabs">${[['company', 'Company'], ['users', 'Logins & roles'], ['products', 'Products & recipes'], ['devices', 'Meters & sensors']].map(t => `<a href="#/settings/${t[0]}" class="${tab === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>` + body;
   window._adm = d;
   if (tab === 'company') {
     bindForm('#f', async x => { delete x.lgfile; await api('/settings', { method: 'PUT', body: x }); ME.settings = { ...ME.settings, ...x }; toast('Saved'); shell(); route(); });
@@ -518,9 +521,9 @@ PAGES.settings = async (m, arg) => {
     bindForm('#f', async x => { await api('/users', { body: x }); closeModal(); toast('Login created'); route(); });
   };
   if (tab === 'devices') $('#ndv').onclick = () => {
-    modal(`<h2>Add meter / camera</h2><form id="f"><label class="f"><span>Name</span><input name="name" required placeholder="Bottle line 2 — flow meter"></label>
-      <div class="fr"><label class="f"><span>Type</span><select name="kind"><option value="flow">Flow meter</option><option value="camera">Camera fill counter</option><option value="level">Level sensor</option></select></label><label class="f"><span>Line</span><input name="line" value="bottle"></label></div>
-      <label class="f"><span>Tank capacity (litres, for camera/level)</span><input name="capacity_l" type="number"></label>
+    modal(`<h2>Add meter / sensor</h2><form id="f"><label class="f"><span>Name</span><input name="name" required placeholder="Bottle line 2 — flow meter"></label>
+      <div class="fr"><label class="f"><span>Type</span><select name="kind"><option value="flow">Flow meter</option><option value="level">Tank level sounter</option><option value="level">Level sensor</option></select></label><label class="f"><span>Line</span><input name="line" value="bottle"></label></div>
+      <label class="f"><span>Tank capacity (litres, for tank level sensor)</span><input name="capacity_l" type="number"></label>
       <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Add</button></div></form>`);
     bindForm('#f', async x => { const r = await api('/devices', { body: x }); closeModal(); toast('Device key: ' + r.api_key); route(); });
   };
@@ -922,6 +925,126 @@ window.printReport = () => {
   const img = el.querySelector('img');
   const go = () => setTimeout(() => window.print(), 60);
   if (img.complete) go(); else { img.onload = go; img.onerror = go; }
+};
+
+// ---------- ✨ AI add-ons ----------
+const canAI = () => has('reports') || has('accounts');
+const AI_TOOLS = [
+  { k: 'aisummary', icon: '📝', name: 'AI Summary', live: 1 },
+  { k: 'aisuggest', icon: '💡', name: 'AI Suggestions', live: 1 },
+  { k: 'forecast', icon: '🔮', name: 'Demand Forecast' },
+  { k: 'route', icon: '🗺️', name: 'Route Optimizer' },
+  { k: 'collections', icon: '💸', name: 'Smart Collections' },
+  { k: 'quality', icon: '🧪', name: 'Water Quality Guard' },
+  { k: 'whatsapp', icon: '🤖', name: 'WhatsApp Order Bot' },
+  { k: 'voice', icon: '🎙️', name: 'Urdu Voice Assistant' },
+  { k: 'churn', icon: '🧲', name: 'Churn Alerts' },
+];
+let aiOpen = false;
+window.aiToggle = e => { e && e.preventDefault(); aiOpen = !aiOpen; const sm = $('#aisub'); if (sm) sm.classList.toggle('open', aiOpen); const c = $('#aichev'); if (c) c.textContent = aiOpen ? '▾' : '▸'; };
+window.aiLocked = k => {
+  const t = AI_TOOLS.find(x => x.k === k); toggleMenu(false);
+  modal(`<div class="ail"><button class="pop-x" onclick="closeModal()" aria-label="Close">✕</button><div class="ail-ic">${t.icon}</div><b>${esc(t.name)}</b><span class="ail-lk">🔒 Locked AI add-on</span>
+    <a class="btn ai-btn" style="--g1:#7c3aed;--g2:#2563eb;width:100%;justify-content:center" target="_blank" rel="noopener" href="${wa('923396886174', `Assalam o Alaikum PokitBio,\nWe want to unlock "${t.name}" for ${ME.settings.company}.`)}">🔓 Unlock on WhatsApp</a>
+    <button class="btn" style="width:100%;justify-content:center;margin-top:8px" onclick="closeModal()">Close</button></div>`);
+};
+function aiMenu() {
+  return `<a href="#" class="ai-head" data-r="ai" onclick="aiToggle(event)"><span class="ic">✨</span>AI Add-ons<span class="nbadge">AI</span><span id="aichev" class="chev">${aiOpen ? '▾' : '▸'}</span></a>
+    <div class="aisub ${aiOpen ? 'open' : ''}" id="aisub">${AI_TOOLS.map(t => t.live ? `<a href="#/${t.k}" data-r="${t.k}"><span class="ic">${t.icon}</span>${t.name}</a>`
+      : `<a href="#" onclick="event.preventDefault();aiLocked('${t.k}')" class="locked"><span class="ic">${t.icon}</span>${t.name}<span class="lk">🔒</span></a>`).join('')}</div>`;
+}
+PAGES.ai = async m => {
+  m.innerHTML = page('✨ AI Add-ons', 'AI tools for your plant') + `<div class="ai-tools">${AI_TOOLS.map(t => t.live
+    ? `<a href="#/${t.k}" class="ai-tool live"><span class="ai-ti">${t.icon}</span><b>${t.name}</b><em class="ok">● Live</em></a>`
+    : `<a href="#" onclick="event.preventDefault();aiLocked('${t.k}')" class="ai-tool"><span class="ai-ti">${t.icon}</span><b>${t.name}</b><em>🔒 Locked</em></a>`).join('')}</div>`;
+};
+// ---- AI Suggestions (working) ----
+PAGES.aisuggest = async m => {
+  const st = window._ais ||= { range: '7', from: addD(ME.today, -6), to: ME.today, lang: 'en' };
+  const ranges = [['1', 'Today', ME.today, ME.today], ['7', 'Last 7 days', addD(ME.today, -6), ME.today], ['30', 'Last 30 days', addD(ME.today, -29), ME.today]];
+  m.innerHTML = page('💡 AI Suggestions', 'What to do next, worked out from your own data') + `
+    <div class="ais-hero sg"><div class="ais-left"><div class="ai-spark">✨ AI SUGGESTIONS</div><h2>Your to-do list, ranked by what matters most</h2>
+      <div class="row" style="gap:10px;margin-top:6px"><div class="chips ais-ranges">${ranges.map(([k, l, a, b]) => `<button class="chip ${st.range === k ? 'on' : ''}" onclick="sgRange('${k}','${a}','${b}')">${l}</button>`).join('')}</div>
+      <div class="seg"><button class="${st.lang === 'en' ? 'on' : ''}" onclick="sgLang('en')">English</button><button class="${st.lang === 'ur' ? 'on' : ''}" onclick="sgLang('ur')">Roman Urdu</button></div></div></div><div class="ai-orb sm"></div></div>
+    <div id="sgout"><div class="card ais-load" style="margin-top:14px"><div class="ai-orb xs"></div><div class="mut">AI is reading your sales, payments, meters and stock…</div></div></div>`;
+  window.sgRange = (k, a, b) => { st.range = k; st.from = a; st.to = b; route(); };
+  window.sgLang = l => { st.lang = l; route(); };
+  let d; try { [d] = await Promise.all([api(`/ai/summary?from=${st.from}&to=${st.to}&lang=${st.lang}`), new Promise(r => setTimeout(r, 700))]); } catch (e) { $('#sgout').innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; return; }
+  const ur = d.lang === 'ur', T = (en, u) => ur ? u : en;
+  const P = { alert: ['#dc2626', T('Do today', 'Aaj karein')], watch: ['#d97706', T('This week', 'Is hafte')], good: ['#16a34a', T('Good to do', 'Acha rahega')] };
+  const done = window._sgDone ||= {};
+  $('#sgout').innerHTML = `<div class="sg-sum"><span>${d.suggestions.length} ${T('suggestions', 'mashware')}</span>${['alert', 'watch', 'good'].map(t => `<span class="sg-pill" style="--c:${P[t][0]}">${d.suggestions.filter(x => x.type === t).length} · ${P[t][1]}</span>`).join('')}<span class="mut small">${dt(d.from)} – ${dt(d.to)}</span></div>
+    <div class="sg-list">${d.suggestions.map((x, i) => { const id = d.from + d.to + i; return `<div class="sg ${done[id] ? 'done' : ''}" style="--c:${P[x.type][0]}"><label class="sg-ck"><input type="checkbox" ${done[id] ? 'checked' : ''} onchange="window._sgDone['${id}']=this.checked;this.closest('.sg').classList.toggle('done',this.checked)"></label>
+      <div class="sg-b"><span class="sg-tag">${P[x.type][1]}</span><b>${esc(x.text)}</b><div class="sg-why">${T('Why', 'Wajah')}: ${esc(x.why)}</div></div><a class="btn sm" href="#/${x.link}">${T('Open', 'Kholein')} →</a></div>`; }).join('') || `<div class="card mut">${T('Nothing to do — all good! ✅', 'Sab theek hai! ✅')}</div>`}</div>
+    <div class="row" style="margin-top:12px"><a class="btn" href="#/aisummary">📝 ${T('See full AI Summary', 'Poora AI khulasa')}</a><a class="btn" target="_blank" rel="noopener" href="${wa(ME.settings.phone || '', `*${ME.settings.company} — AI suggestions*\n${d.suggestions.map((x, i) => `${i + 1}. ${x.text}`).join('\n')}\n_Powered by PokitBio_`)}">📲 ${T('Send to WhatsApp', 'WhatsApp par bhejein')}</a></div>`;
+};
+
+// ---- AI Summary (working) ----
+window._ais = null;
+function gauge(score) {
+  const c = score >= 75 ? '#16a34a' : score >= 55 ? '#f59e0b' : '#dc2626', a = Math.PI * (1 - score / 100), x = 100 + 80 * Math.cos(a), y = 100 - 80 * Math.sin(a);
+  return `<svg viewBox="0 0 200 115" class="gauge"><path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="#eef2f7" stroke-width="16" stroke-linecap="round"/><path d="M20 100 A80 80 0 ${score > 50 ? 0 : 0} 1 ${x.toFixed(1)} ${y.toFixed(1)}" fill="none" stroke="${c}" stroke-width="16" stroke-linecap="round"/><text x="100" y="92" text-anchor="middle" font-size="38" font-weight="800" fill="#0f172a">${score}</text><text x="100" y="110" text-anchor="middle" font-size="11" fill="#64748b">out of 100</text></svg>`;
+}
+PAGES.aisummary = async m => {
+  const st = window._ais ||= { range: '7', from: addD(ME.today, -6), to: ME.today, lang: 'en' };
+  const ranges = [['1', 'Today', ME.today, ME.today], ['7', 'Last 7 days', addD(ME.today, -6), ME.today], ['m', 'This month', ME.today.slice(0, 8) + '01', ME.today], ['30', 'Last 30 days', addD(ME.today, -29), ME.today]];
+  m.innerHTML = page('AI Summary Reports', '✨ Included AI add-on · explains your numbers in plain language') + `
+    <div class="ais-hero"><div class="ais-left"><div class="ai-spark">✨ AI SUMMARY</div><h2>What happened, why, and what to do next</h2>
+      <div class="chips ais-ranges">${ranges.map(([k, l, a, b]) => `<button class="chip ${st.range === k ? 'on' : ''}" onclick="aisRange('${k}','${a}','${b}')">${l}</button>`).join('')}<button class="chip ${st.range === 'c' ? 'on' : ''}" onclick="aisRange('c')">Custom</button></div>
+      <div class="row ais-custom" style="display:${st.range === 'c' ? 'flex' : 'none'}"><input type="date" id="aif" value="${st.from}"><input type="date" id="ait" value="${st.to}"></div>
+      <div class="row" style="margin-top:12px"><div class="seg"><button class="${st.lang === 'en' ? 'on' : ''}" onclick="aisLang('en')">English</button><button class="${st.lang === 'ur' ? 'on' : ''}" onclick="aisLang('ur')">Roman Urdu</button></div>
+      <button class="btn ai-btn" style="--g1:#7c3aed;--g2:#2563eb" id="aigo">✨ Generate summary</button></div></div><div class="ai-orb sm"></div></div>
+    <div id="aiout"></div>`;
+  window.aisRange = (k, a, b) => { st.range = k; if (a) { st.from = a; st.to = b; } route(); };
+  window.aisLang = l => { st.lang = l; route(); };
+  $('#aigo').onclick = () => genAI(st);
+  genAI(st);
+};
+async function genAI(st) {
+  if (st.range === 'c') { st.from = $('#aif').value; st.to = $('#ait').value; }
+  const steps = ['Reading sales & orders', 'Comparing with the previous period', 'Checking payments & pending credit', 'Checking meters, stock & returns', 'Writing your summary'];
+  const out = $('#aiout');
+  out.innerHTML = `<div class="card ais-load"><div class="ai-orb xs"></div><div>${steps.map((s, i) => `<div class="ais-step" id="aist${i}"><span class="dot"></span>${s}…</div>`).join('')}</div></div>`;
+  const anim = (async () => { for (let i = 0; i < steps.length; i++) { await new Promise(r => setTimeout(r, 330)); const e = $('#aist' + i); if (e) e.classList.add('done'); } })();
+  let d; try { [d] = await Promise.all([api(`/ai/summary?from=${st.from}&to=${st.to}&lang=${st.lang}`), anim]); } catch (e) { out.innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; return; }
+  window._aid = d; const ur = d.lang === 'ur';
+  const T = (en, u) => ur ? u : en, col = { alert: '#dc2626', watch: '#d97706', good: '#16a34a' }, lab = { alert: T('Act now', 'Fori kaam'), watch: T('Keep an eye', 'Nazar rakhein'), good: T('Going well', 'Acha chal raha') };
+  out.innerHTML = `
+    <div class="ais-top"><div class="card ais-score">${gauge(d.score)}<div class="ais-verdict" style="color:${d.score >= 75 ? '#16a34a' : d.score >= 55 ? '#d97706' : '#dc2626'}">${esc(d.verdict)}</div><div class="small mut">${T('Business health score', 'Karobar ki sehat ka score')}</div></div>
+      <div class="card ais-narr"><div class="ais-lbl">✨ ${d.source === 'ai' ? T('Written by AI', 'AI ne likha') : T('AI summary', 'AI khulasa')} · ${dt(d.from)} – ${dt(d.to)} <span class="mut">(${T('vs', 'muqabla')} ${dt(d.prevFrom)} – ${dt(d.prevTo)})</span></div><p>${esc(d.narrative)}</p>
+        <div class="ais-kpis">${d.kpis.map(([k, v, s]) => `<div><small>${esc(k)}</small><b>${esc(v)}</b><em>${esc(s)}</em></div>`).join('')}</div>
+        <div class="row" style="margin-top:12px"><button class="btn" onclick="printAI()">🖨 Save PDF</button><a class="btn" target="_blank" rel="noopener" href="${wa(ME.settings.phone || '', aiWaText(d))}">📲 Share on WhatsApp</a><button class="btn" onclick="genAI(window._ais)">🔄 Regenerate</button></div></div></div>
+    <div class="card" style="margin-top:14px"><h3>${T('Why this score?', 'Ye score kyun?')} <span class="small mut">${T('every point is explained', 'har point ki wajah')}</span></h3>
+      ${d.comp.map(c => `<div class="ais-comp"><span>${esc(c.k)}</span><div class="pbar"><i style="width:${c.v / c.mx * 100}%;background:${c.v / c.mx >= .7 ? '#16a34a' : c.v / c.mx >= .4 ? '#f59e0b' : '#dc2626'}"></i></div><b>${c.v}/${c.mx}</b><em>${esc(c.why)}</em></div>`).join('')}</div>
+    <div class="dash-h" style="margin-top:18px">${T('What the AI found', 'AI ne kya dekha')} (${d.insights.length})</div>
+    <div class="ais-ins">${d.insights.map(i => `<div class="ins" style="--c:${col[i.type]}"><div class="ins-h"><span class="ins-ic">${i.icon}</span><div><span class="ins-tag">${lab[i.type]}</span><b>${esc(i.title)}</b></div></div><p>${esc(i.text)}</p>
+      ${i.because.length ? `<div class="ins-why"><div class="ins-wl">${T('Because', 'Wajah')}</div>${i.because.map(b => `<div>• ${esc(b)}</div>`).join('')}</div>` : ''}
+      <div class="ins-ev">${i.evidence.map(([k, v]) => `<span><small>${esc(k)}</small>${esc(String(v))}</span>`).join('')}</div></div>`).join('')}</div>
+    <div class="grid g2" style="margin-top:14px"><div class="card"><h3>✅ ${T('What to do next', 'Ab kya karein')}</h3>${d.actions.length ? d.actions.map((a, i) => `<label class="ais-act"><input type="checkbox"><span>${i + 1}. ${esc(a)}</span></label>`).join('') : `<div class="mut">${T('Nothing urgent — keep going!', 'Kuch fori nahi — aise hi jari rakhein!')}</div>`}</div>
+      <div class="card"><details open><summary class="b">🔍 ${T('How this summary was made', 'Ye khulasa kaise bana')}</summary><div class="small" style="margin-top:8px;line-height:1.7">${d.method.map(x => `<div>• ${esc(x)}</div>`).join('')}</div></details></div></div>`;
+}
+function aiWaText(d) {
+  return `*${ME.settings.company} — AI summary*\n${dt(d.from)} – ${dt(d.to)}\nHealth score: ${d.score}/100 (${d.verdict})\n\n${d.narrative}\n\n${d.actions.length ? '✅ ' + d.actions.slice(0, 3).join('\n✅ ') : ''}\n\n_Powered by PokitBio_`;
+}
+window.printAI = () => {
+  const d = window._aid; if (!d) return; const set = ME.settings, ur = d.lang === 'ur', T = (en, u) => ur ? u : en;
+  const col = { alert: '#dc2626', watch: '#d97706', good: '#16a34a' };
+  let el = document.getElementById('printdoc'); if (!el) { el = document.createElement('div'); el.id = 'printdoc'; document.body.appendChild(el); }
+  const now = new Date().toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  el.innerHTML = `<style>@page{size:A4 portrait;margin:11mm 11mm 15mm;@bottom-right{content:"Page " counter(page) " of " counter(pages);font:8pt system-ui;color:#64748b}@bottom-center{content:"Powered by PokitBio · +92 339 6886174";font:8pt system-ui;color:#94a3b8}}</style>
+    <div class="pd-head"><img src="${set.logo || '/icon.svg'}" alt=""><div class="pd-co"><div class="pd-name">${esc(set.company || '')}</div><div class="pd-addr">${esc([set.address, set.city].filter(Boolean).join(', '))}${set.phone ? ' · ☎ ' + esc(set.phone) : ''}</div></div>
+      <div class="pd-meta"><div class="pd-doc">✨ ${T('AI Business Summary', 'AI Karobari Khulasa')}</div><div>${dLong(d.from)} — ${dLong(d.to)}</div><div class="pd-small">Printed ${esc(now)} · by ${esc(ME.user.name)}</div></div></div>
+    <div class="pd-band" style="background:linear-gradient(90deg,#7c3aed,#2563eb)"><span>✨ ${T('AI Business Summary', 'AI Karobari Khulasa')}</span><span>${T('Health score', 'Score')}: ${d.score}/100 · ${esc(d.verdict)}</span></div>
+    <div class="pd-ai-narr">${esc(d.narrative)}</div>
+    <div class="pd-cards">${d.kpis.map(([k, v, s]) => `<div><small>${esc(k)}</small><b>${esc(v)}</b><div style="font-size:8pt;color:#64748b">${esc(s)}</div></div>`).join('')}</div>
+    <div class="pd-sec">${T('Why this score', 'Score ki wajah')}</div><table class="pd-t"><tbody>${d.comp.map(c => `<tr><td>${esc(c.k)}</td><td class="n"><b>${c.v}</b> / ${c.mx}</td><td>${esc(c.why)}</td></tr>`).join('')}</tbody></table>
+    <div class="pd-sec">${T('What the AI found', 'AI ne kya dekha')}</div>${d.insights.map(i => `<div class="pd-ins" style="border-left-color:${col[i.type]}"><b>${i.icon} ${esc(i.title)}</b><div>${esc(i.text)}</div>${i.because.length ? `<div class="pd-why">${i.because.map(b => '• ' + esc(b)).join('<br>')}</div>` : ''}</div>`).join('')}
+    <div class="pd-sec">✅ ${T('What to do next', 'Ab kya karein')}</div>${d.actions.map((a, i) => `<div class="pd-act">☐ ${i + 1}. ${esc(a)}</div>`).join('') || '<div>—</div>'}
+    <div class="pd-sec">${T('How this summary was made', 'Ye khulasa kaise bana')}</div><div class="pd-why">${d.method.map(x => '• ' + esc(x)).join('<br>')}</div>
+    <div class="pd-foot">${T('AI summary generated from', 'Ye khulasa in ki entries se bana')}: ${esc(set.company || '')} · Powered by <b>PokitBio</b> · WhatsApp +92 339 6886174</div>`;
+  document.body.classList.add('printing');
+  const done = () => { document.body.classList.remove('printing'); window.removeEventListener('afterprint', done); };
+  window.addEventListener('afterprint', done); setTimeout(() => window.print(), 80);
 };
 
 // ---------- reports centre ----------

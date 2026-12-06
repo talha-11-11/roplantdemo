@@ -133,7 +133,7 @@ async function seed(c) {
   for (const s of S) await c.query('INSERT INTO suppliers (name,phone,items) VALUES ($1,$2,$3)', s);
 
   const dev = [
-    ['Treated water tank T-1 (camera fill counter)', 'camera', 'tank', 2500, 'demo-tank-cam-01'],
+    ['Treated water tank T-1 (level sensor)', 'level', 'tank', 2500, 'demo-tank-level-01'],
     ['19 L can filling line — flow meter', 'flow', 'can19', 0, 'demo-flow-can19'],
     ['12 L can filling line — flow meter', 'flow', 'can12', 0, 'demo-flow-can12'],
     ['Bottle filling line — flow meter', 'flow', 'bottle', 0, 'demo-flow-bottle'],
@@ -245,6 +245,7 @@ async function seed(c) {
 async function migrate() {
   await pool.query(SCHEMA);
   await pool.query('ALTER TABLE customers ADD COLUMN IF NOT EXISTS next_date date');
+  await pool.query("UPDATE devices SET kind='level', name=replace(name, 'camera fill counter', 'level sensor') WHERE kind='camera'");
   await pool.query("INSERT INTO settings VALUES ('address','Plot 12, Small Industrial Estate, Sargodha Road') ON CONFLICT DO NOTHING");
   await pool.query('ALTER TABLE products ADD COLUMN IF NOT EXISTS home_price int');
   await pool.query("UPDATE products SET home_price = CASE WHEN litres >= 19 THEN 150 WHEN litres >= 12 THEN 80 END WHERE home_price IS NULL AND unit = 'can'");
@@ -254,6 +255,7 @@ async function migrate() {
   if (!hc && !(await q("SELECT 1 FROM settings WHERE key='home_seeded'")).length) { await tx(async c => { await seedHome(c); await c.query("INSERT INTO settings VALUES ('home_seeded','1') ON CONFLICT DO NOTHING"); }); console.log('Home delivery demo data loaded'); }
   if (!(await q("SELECT 1 FROM settings WHERE key='extras_seeded'")).length) { await tx(async c => { await seedExtras(c); await c.query("INSERT INTO settings VALUES ('extras_seeded','1') ON CONFLICT DO NOTHING"); }); console.log('Returns / damaged demo data loaded'); }
   else if (process.env.SUPERADMIN_PASSWORD) await q("UPDATE users SET pass_hash=$1 WHERE username='pokitbio'", [hash(process.env.SUPERADMIN_PASSWORD)]);
+  _company = (await q("SELECT value FROM settings WHERE key='company'"))[0]?.value || _company;
   console.log('Database ready');
 }
 
@@ -297,13 +299,13 @@ app.post('/api/login', wrap(async (req, res) => {
 }));
 app.post('/api/logout', wrap(async (req, res) => { const t = cookies(req).sid; if (t) await q('DELETE FROM sessions WHERE token=$1', [t]); res.setHeader('Set-Cookie', 'sid=; Path=/; Max-Age=0'); return { ok: true }; }));
 
-// IoT endpoint for real meters / camera counters (no login; device key in URL)
+// IoT endpoint for real flow meters / tank level sensors (no login; device key in URL)
 // POST /api/iot/<api_key>   body: {"litres": 18.9}  or  {"fills": 1}
 app.post('/api/iot/:key', wrap(async req => {
   const d = (await q('SELECT * FROM devices WHERE api_key=$1 AND active', [req.params.key]))[0];
   if (!d) throw new Bad('Unknown device key', 404);
   let litres = num(req.body.litres), fills = int(req.body.fills);
-  if (d.kind === 'camera' && fills && !litres) litres = fills * num(d.capacity_l);
+  if (d.kind === 'level' && fills && !litres) litres = fills * num(d.capacity_l);
   if (litres < 0 || fills < 0) throw new Bad('Invalid reading');
   await q("INSERT INTO readings (device_id,day,litres,fills,source) VALUES ($1,$2,$3,$4,'device')", [d.id, today(), litres, fills]);
   await q('UPDATE devices SET last_seen=now() WHERE id=$1', [d.id]);
@@ -426,7 +428,7 @@ app.post('/api/sensors/simulate', need('sensors', 'production'), wrap(async () =
   const out = [];
   for (const d of devs) {
     let litres, fills = 0;
-    if (d.kind === 'camera') { if (Math.random() < 0.5) continue; fills = 1; litres = num(d.capacity_l); }
+    if (d.kind === 'level') { if (Math.random() < 0.5) continue; fills = 1; litres = num(d.capacity_l); }
     else litres = +(d.line === 'can19' ? 150 + Math.random() * 450 : 60 + Math.random() * 220).toFixed(1);
     await q("INSERT INTO readings (device_id,day,litres,fills,source) VALUES ($1,$2,$3,$4,'simulated')", [d.id, today(), litres, fills]);
     await q('UPDATE devices SET last_seen=now() WHERE id=$1', [d.id]);
@@ -435,7 +437,7 @@ app.post('/api/sensors/simulate', need('sensors', 'production'), wrap(async () =
   return { ok: true, out };
 }));
 app.post('/api/devices', need('admin'), wrap(async req => {
-  const b = req.body; if (!b.name || !['flow', 'camera', 'level'].includes(b.kind)) throw new Bad('Name and type are required');
+  const b = req.body; if (!b.name || !['flow', 'level'].includes(b.kind)) throw new Bad('Name and type are required');
   const key = 'dev-' + crypto.randomBytes(8).toString('hex');
   await q('INSERT INTO devices (name,kind,line,capacity_l,api_key) VALUES ($1,$2,$3,$4,$5)', [b.name, b.kind, b.line || 'tank', num(b.capacity_l), key]);
   return { ok: true, api_key: key };
@@ -1118,6 +1120,151 @@ app.get('/api/rep/:name', need('reports'), wrap(async req => {
   r.rows.forEach(row => { for (const k of Object.keys(row)) if (row[k] instanceof Date) row[k] = row[k].toISOString().slice(0, 10); });
   return { from, to, ...r };
 }));
+
+// ---------- ✨ AI summary (explainable) ----------
+// Reads the plant's own numbers, compares with the previous period, and explains what happened and why.
+// Works without any outside service. If ANTHROPIC_API_KEY and AI_MODEL are set, an AI model also writes the opening paragraph from the same facts.
+app.get('/api/ai/summary', need('reports', 'accounts'), wrap(async req => {
+  const T = today(), to = req.query.to || T, from = req.query.from || addDays(to, -6), ur = req.query.lang === 'ur';
+  if (from > to) throw new Bad('Start date is after end date');
+  const span = Math.round((new Date(to) - new Date(from)) / 864e5) + 1, pf = addDays(from, -span), pt = addDays(from, -1);
+  const L = (en, u) => ur ? u : en, R = v => 'Rs ' + Math.round(v).toLocaleString('en-US'), P = v => (v > 0 ? '+' : '') + Math.round(v) + '%';
+  const ch = (a, b) => b ? (a - b) / b * 100 : (a ? 100 : 0);
+  const one = async (sql, p) => num((await q(sql, p))[0]?.v);
+  const salesP = async (f, t2) => ({
+    dist: await one("SELECT coalesce(sum(debit),0) v FROM ledger WHERE kind='sale' AND day BETWEEN $1 AND $2", [f, t2]),
+    home: await one('SELECT coalesce(sum(amount),0) v FROM deliveries WHERE day BETWEEN $1 AND $2', [f, t2]),
+    ret: await one('SELECT coalesce(sum(amount),0) v FROM returns WHERE day BETWEEN $1 AND $2', [f, t2]),
+    recv: await one("SELECT coalesce(sum(credit),0) v FROM ledger WHERE kind='payment' AND day BETWEEN $1 AND $2", [f, t2]) + await one('SELECT coalesce(sum(amount),0) v FROM cust_payments WHERE day BETWEEN $1 AND $2', [f, t2]),
+    exp: await one("SELECT coalesce(sum(amount),0) v FROM expenses WHERE day BETWEEN $1 AND $2 AND category !~* '(salar|electric|rent|wapda|fesco)'", [f, t2])
+      + Math.round(await one("SELECT coalesce(sum(amount),0) v FROM expenses WHERE day > $1::date - 60 AND day <= $1::date AND category ~* '(salar|electric|rent|wapda|fesco)'", [t2]) / 60 * ((new Date(t2) - new Date(f)) / 864e5 + 1)),
+    has: await one("SELECT count(*) v FROM (SELECT 1 FROM ledger WHERE kind='sale' AND day BETWEEN $1 AND $2 UNION ALL SELECT 1 FROM deliveries WHERE day BETWEEN $1 AND $2) z", [f, t2]),
+    cogs: await one(`SELECT coalesce(sum(v),0) v FROM (SELECT oi.qty*p.cost v FROM order_items oi JOIN orders o ON o.id=oi.order_id JOIN products p ON p.id=oi.product_id WHERE o.dispatched_on BETWEEN $1 AND $2
+       UNION ALL SELECT d.qty*p.cost FROM deliveries d JOIN products p ON p.id=d.product_id WHERE d.day BETWEEN $1 AND $2) z`, [f, t2]),
+  });
+  const cur = await salesP(from, to), prev = await salesP(pf, pt);
+  const sale = x => x.dist + x.home - x.ret, profit = x => sale(x) - x.cogs - x.exp;
+  const sC = sale(cur), sP = sale(prev), noPrev = !prev.has, gr = noPrev ? 0 : ch(sC, sP);
+  const byProd = async (f, t2) => Object.fromEntries((await q(`SELECT p.name, sum(v) v, sum(qn) qn FROM (SELECT oi.product_id pid, oi.qty*oi.price v, oi.qty qn FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE o.dispatched_on BETWEEN $1 AND $2
+    UNION ALL SELECT product_id, amount, qty FROM deliveries WHERE day BETWEEN $1 AND $2) z JOIN products p ON p.id=z.pid GROUP BY p.name`, [f, t2])).map(r => [r.name, { v: num(r.v), q: num(r.qn) }]));
+  const byZone = async (f, t2) => Object.fromEntries((await q(`SELECT zone, sum(v) v FROM (SELECT d.area zone, o.total v FROM orders o JOIN distributors d ON d.id=o.distributor_id WHERE o.dispatched_on BETWEEN $1 AND $2
+    UNION ALL SELECT c.area, x.amount FROM deliveries x JOIN customers c ON c.id=x.customer_id WHERE x.day BETWEEN $1 AND $2) z GROUP BY zone`, [f, t2])).map(r => [r.zone || '—', num(r.v)]));
+  const pc = await byProd(from, to), pp = await byProd(pf, pt), zc = await byZone(from, to), zp = await byZone(pf, pt);
+  const movers = Object.keys({ ...pc, ...pp }).map(k => ({ k, c: pc[k]?.v || 0, p: pp[k]?.v || 0, q: pc[k]?.q || 0, d: (pc[k]?.v || 0) - (pp[k]?.v || 0) })).sort((a, b) => b.d - a.d);
+  const zmov = Object.keys({ ...zc, ...zp }).map(k => ({ k, c: zc[k] || 0, p: zp[k] || 0, d: (zc[k] || 0) - (zp[k] || 0) })).sort((a, b) => a.d - b.d);
+  const lb = await balances(), cb = await custBalances(), recvAll = [...Object.values(lb), ...Object.values(cb)].filter(v => v > 0).reduce((s, v) => s + v, 0);
+  const lastPay = Object.fromEntries((await q(`SELECT k, max(day) d FROM (SELECT 'C'||customer_id k, day FROM cust_payments UNION ALL SELECT 'D'||distributor_id, day FROM ledger WHERE kind='payment') x GROUP BY k`)).map(r => [r.k, r.d]));
+  const custs = await q('SELECT * FROM customers WHERE active'), dists = await q('SELECT * FROM distributors WHERE active');
+  const overdue = [...custs.map(c => ['C' + c.id, c.name, cb[c.id] || 0]), ...dists.map(d => ['D' + d.id, d.name, lb[d.id] || 0])].filter(([k, , b]) => b > 0 && (!lastPay[k] || lastPay[k] < addDays(T, -30))).sort((a, b) => b[2] - a[2]);
+  const overLimit = dists.filter(d => d.credit_limit && (lb[d.id] || 0) > d.credit_limit).map(d => [d.name, lb[d.id], d.credit_limit]);
+  const coll = sC ? cur.recv / sC * 100 : 0, collP = sP ? prev.recv / sP * 100 : 0;
+  // meters vs logged
+  const sens = await sensorSummary(from, to), flows = sens.filter(s => s.kind === 'flow' && s.variance !== null);
+  const leakDays = await q(`SELECT r.day, sum(r.litres) m, (SELECT coalesce(sum(b.qty*p.litres),0) FROM batches b JOIN products p ON p.id=b.product_id WHERE b.day=r.day AND p.line IN (SELECT line FROM devices WHERE kind='flow')) l
+    FROM readings r JOIN devices d ON d.id=r.device_id WHERE d.kind='flow' AND r.day BETWEEN $1 AND $2 GROUP BY r.day`, [from, to]);
+  const badDays = leakDays.filter(r => num(r.l) && (num(r.m) - num(r.l)) / num(r.l) * 100 > 6).map(r => ({ day: r.day, gap: (num(r.m) - num(r.l)) / num(r.l) * 100, litres: num(r.m) - num(r.l) }));
+  const ps = await productStock(), ms = await materialStock();
+  const prods = await q('SELECT * FROM products WHERE active ORDER BY sort'), mats = await q('SELECT * FROM materials WHERE active');
+  const use = Object.fromEntries((await q("SELECT item_id, -sum(qty)/7 u FROM stock_moves WHERE item_type='material' AND reason='Used in production' AND day>=$1 GROUP BY item_id", [addDays(T, -6)])).map(r => [r.item_id, num(r.u)]));
+  const lowP = prods.filter(p => (ps[p.id] || 0) <= p.low_stock), shortM = mats.map(m => ({ ...m, left: use[m.id] ? (ms[m.id] || 0) / use[m.id] : null })).filter(m => m.left !== null && m.left < 10).sort((a, b) => a.left - b.left);
+  const expC = Object.fromEntries((await q('SELECT category, sum(amount) v FROM expenses WHERE day BETWEEN $1 AND $2 GROUP BY category', [from, to])).map(r => [r.category, num(r.v)]));
+  const expP = Object.fromEntries((await q('SELECT category, sum(amount) v FROM expenses WHERE day BETWEEN $1 AND $2 GROUP BY category', [pf, pt])).map(r => [r.category, num(r.v)]));
+  const topExp = Object.entries(expC).filter(([k]) => !/(salar|electric|rent|wapda|fesco)/i.test(k)).sort((a, b) => b[1] - a[1])[0];
+  // home customers slowing down (last 7 days vs the 7 before)
+  const slow = (await q(`SELECT c.name, c.area, coalesce(sum(d.qty) FILTER (WHERE d.day > $1::date - 7),0)::int now, coalesce(sum(d.qty) FILTER (WHERE d.day <= $1::date - 7 AND d.day > $1::date - 14),0)::int before
+    FROM customers c LEFT JOIN deliveries d ON d.customer_id=c.id WHERE c.active GROUP BY c.id HAVING coalesce(sum(d.qty) FILTER (WHERE d.day <= $1::date - 7 AND d.day > $1::date - 14),0) >= 3`, [to]))
+    .filter(r => r.now < r.before * 0.5).sort((a, b) => (a.now / a.before) - (b.now / b.before));
+  const riders = await q(`SELECT rider_name r, sum(qty)::int q, count(DISTINCT customer_id)::int c, sum(amount) v FROM deliveries WHERE day BETWEEN $1 AND $2 AND rider_name IS NOT NULL GROUP BY rider_name ORDER BY v DESC`, [from, to]);
+  const dmg = await one(`SELECT coalesce(sum(n),0) v FROM (SELECT -s.qty n FROM stock_moves s JOIN products p ON p.id=s.item_id WHERE s.item_type='product' AND p.returnable AND s.reason ILIKE 'damag%' AND s.day BETWEEN $1 AND $2
+    UNION ALL SELECT r.qty FROM returns r WHERE NOT r.restock AND r.day BETWEEN $1 AND $2) z`, [from, to]);
+
+  // ---- insights (each one explains itself) ----
+  const ins = [], act = [], sug = [];
+  const A = (text, why, type, link) => { act.push(text); sug.push({ text, why, type, link }); };
+  const add = (type, icon, title, text, because, evidence) => ins.push({ type, icon, title, text, because, evidence });
+  const top = movers[0], bot = movers[movers.length - 1];
+  add(gr >= 3 ? 'good' : gr <= -5 ? 'alert' : 'watch', gr >= 0 ? '📈' : '📉',
+    noPrev ? L(`Sales: ${R(sC)} in ${span} days`, `Sale: ${span} din mein ${R(sC)}`) : L(`Sales ${gr >= 0 ? 'grew' : 'fell'} ${Math.abs(Math.round(gr))}% to ${R(sC)}`, `Sale ${Math.abs(Math.round(gr))}% ${gr >= 0 ? 'barhi' : 'kam hui'}, kul ${R(sC)}`),
+    noPrev ? L(`There is no earlier data to compare with yet. Distributors brought ${R(cur.dist)} and home delivery ${R(cur.home)}.`, `Compare karne ke liye pehle ka data abhi nahi. Distributors se ${R(cur.dist)} aur home delivery se ${R(cur.home)}.`) : L(`Compared with the previous ${span} days (${R(sP)}). Distributors brought ${R(cur.dist)} and home delivery ${R(cur.home)}.`, `Pichle ${span} din (${R(sP)}) ke muqable mein. Distributors se ${R(cur.dist)} aur home delivery se ${R(cur.home)}.`),
+    [top && top.d > 0 ? L(`Biggest increase: ${top.k} (+${R(top.d)})`, `Sab se zyada izafa: ${top.k} (+${R(top.d)})`) : null,
+      bot && bot.d < 0 ? L(`Biggest drop: ${bot.k} (${R(bot.d)})`, `Sab se zyada kami: ${bot.k} (${R(bot.d)})`) : null,
+      zmov[0] && zmov[0].d < 0 ? L(`Weakest area: ${zmov[0].k} (${R(zmov[0].d)} vs before)`, `Kamzor area: ${zmov[0].k} (${R(zmov[0].d)})`) : null,
+      cur.ret ? L(`Returns reduced sales by ${R(cur.ret)}`, `Returns ki wajah se ${R(cur.ret)} kam`) : null].filter(Boolean),
+    [[L('This period', 'Is dafa'), R(sC)], [L('Previous', 'Pichli dafa'), R(sP)], [L('Change', 'Farq'), P(gr)]]);
+  if (bot && bot.d < 0 && Math.abs(bot.d) > sP * 0.03) A(L(`Call distributors in ${zmov[0]?.k || 'weak areas'} — ${bot.k} sales are down ${R(-bot.d)}.`, `${zmov[0]?.k || 'kamzor area'} ke distributors ko call karein — ${bot.k} ki sale ${R(-bot.d)} kam hai.`), L('Sales are down vs the previous period', 'Sale pichli dafa se kam hai'), 'alert', 'reports/sales');
+  add(coll >= 90 ? 'good' : coll >= 70 ? 'watch' : 'alert', '💰',
+    L(`Collected ${Math.round(coll)}% of sales (${R(cur.recv)})`, `Sale ka ${Math.round(coll)}% wusool hua (${R(cur.recv)})`),
+    L(`For every Rs 100 sold, Rs ${Math.round(coll)} came back as cash. ${coll < 100 ? `Rs ${R(sC - cur.recv).slice(3)} of this period's sales is still pending.` : 'Old dues are also being recovered.'}`, `Har Rs 100 ki sale par Rs ${Math.round(coll)} wapis aaye. ${coll < 100 ? `Is dafa ki ${R(sC - cur.recv)} sale abhi pending hai.` : 'Purane baqaye bhi wusool ho rahe hain.'}`),
+    [noPrev ? null : L(`Previous period collection: ${Math.round(collP)}%`, `Pichli dafa: ${Math.round(collP)}%`), L(`Total pending (all customers): ${R(recvAll)}`, `Kul pending: ${R(recvAll)}`), overdue.length ? L(`${overdue.length} customers have not paid in 30+ days (${R(overdue.reduce((s, o) => s + o[2], 0))})`, `${overdue.length} customers ne 30+ din se payment nahi ki`) : null].filter(Boolean),
+    [[L('Sales', 'Sale'), R(sC)], [L('Received', 'Wusool'), R(cur.recv)], [L('Collection', 'Wusooli'), Math.round(coll) + '%']]);
+  if (overdue.length) A(L(`Send payment reminders to ${overdue.slice(0, 3).map(o => o[1]).join(', ')}${overdue.length > 3 ? ` and ${overdue.length - 3} more` : ''}.`, `${overdue.slice(0, 3).map(o => o[1]).join(', ')} ko payment reminder bhejein.`), L(`${overdue.length} customers have not paid in 30+ days`, `${overdue.length} customers ne 30+ din se payment nahi ki`), 'alert', 'reports/ageing');
+  if (overLimit.length) { add('alert', '⛔', L(`${overLimit.length} distributor${overLimit.length > 1 ? 's are' : ' is'} over the credit limit`, `${overLimit.length} distributor credit limit se upar hain`),
+    L('They owe more than the limit you set. New orders to them increase the risk.', 'In ka baqaya aap ki set ki hui limit se zyada hai. Naye orders se risk barhega.'),
+    overLimit.map(([n, b, l]) => `${n}: ${R(b)} / ${L('limit', 'limit')} ${R(l)}`), [[L('Distributors', 'Distributors'), overLimit.length], [L('Over by', 'Zyada'), R(overLimit.reduce((s, x) => s + x[1] - x[2], 0))]]);
+    A(L(`Hold new orders for ${overLimit[0][0]} until a payment is received.`, `${overLimit[0][0]} ke naye orders payment aane tak rokein.`), L('Their balance is above the credit limit', 'Baqaya credit limit se zyada hai'), 'alert', 'distributors'); }
+  const pr = profit(cur), prP = profit(prev), mg = sC ? pr / sC * 100 : 0;
+  add(pr > 0 && mg >= 15 ? 'good' : pr > 0 ? 'watch' : 'alert', '🧮', L(`Estimated profit ${R(pr)} (${Math.round(mg)}% margin)`, `Andazan munafa ${R(pr)} (${Math.round(mg)}% margin)`),
+    L(`Sales ${R(sC)} − cost of goods ${R(cur.cogs)} − expenses ${R(cur.exp)}. ${prP ? `Previous period: ${R(prP)}.` : ''}`, `Sale ${R(sC)} − maal ki laagat ${R(cur.cogs)} − kharche ${R(cur.exp)}. ${prP ? `Pichli dafa: ${R(prP)}.` : ''}`),
+    [topExp ? L(`Biggest day-to-day expense: ${topExp[0]} ${R(topExp[1])}${expP[topExp[0]] ? ` (${P(ch(topExp[1], expP[topExp[0]]))} vs before)` : ''}`, `Sab se bara kharcha: ${topExp[0]} ${R(topExp[1])}`) : null,
+      noPrev ? null : L(`Expenses ${P(ch(cur.exp, prev.exp))} vs previous period`, `Kharche pichli dafa se ${P(ch(cur.exp, prev.exp))}`), L('Salaries, electricity and rent are spread evenly over the month.', 'Tankhwah, bijli aur kiraya poore mahine par barabar baante gaye hain.')].filter(Boolean),
+    [[L('Profit', 'Munafa'), R(pr)], [L('Margin', 'Margin'), Math.round(mg) + '%'], [L('Expenses', 'Kharche'), R(cur.exp)]]);
+  if (badDays.length || flows.some(f => f.variance > 6)) {
+    const lost = badDays.reduce((s, d) => s + d.litres, 0);
+    add('alert', '💧', L(`Meters found ${nf(lost)} litres not matched to any batch`, `Meters ne ${nf(lost)} litre aisa pani pakra jo kisi batch mein nahi`),
+      L(`On ${badDays.length} day${badDays.length > 1 ? 's' : ''} the filling-line meters measured over 6% more water than the batches staff logged. That is about ${nf(lost / 19)} dispenser cans of water.`, `${badDays.length} din filling meters ne logged batches se 6% se zyada pani dikhaya — taqreeban ${nf(lost / 19)} dispenser cans.`),
+      badDays.slice(0, 4).map(d => `${dt(d.day)}: +${Math.round(d.gap)}% (${nf(d.litres)} L)`), [[L('Days flagged', 'Din'), badDays.length], [L('Extra water', 'Zyada pani'), nf(lost) + ' L']]);
+    A(L(`Check production entries for ${badDays.map(d => dt(d.day)).slice(0, 2).join(' and ')} — unlogged cans or a leak.`, `${badDays.map(d => dt(d.day)).slice(0, 2).join(' aur ')} ki production entries check karein.`), L('Meters measured more water than logged batches', 'Meters ne logged batches se zyada pani dikhaya'), 'alert', 'monitor');
+  } else add('good', '💧', L('Meters match logged production', 'Meters aur production entries match hain'), L('Water measured on the filling lines is within normal spillage of the batches logged.', 'Filling lines ka pani logged batches ke mutabiq hai.'), flows.map(f => `${f.name}: ${f.variance === null ? '—' : P(f.variance)}`), [[L('Lines', 'Lines'), flows.length]]);
+  if (lowP.length || shortM.length) {
+    add(shortM.some(m => m.left < 5) || lowP.length ? 'alert' : 'watch', '📦', L('Stock needs attention', 'Stock par tawajjo chahiye'),
+      L('At the current usage rate some items will run out soon.', 'Mojooda istemal ke hisaab se kuch cheezen jald khatam hongi.'),
+      [...lowP.map(p => `${p.name}: ${nf(ps[p.id] || 0)} ${p.unit} ${L('left (minimum', 'baqi (kam az kam')} ${p.low_stock})`), ...shortM.slice(0, 4).map(m => `${m.name}: ≈ ${Math.floor(m.left)} ${L('days left', 'din baqi')}`)],
+      [[L('Low products', 'Kam products'), lowP.length], [L('Materials < 10 days', 'Material < 10 din'), shortM.length]]);
+    if (shortM[0]) A(L(`Order ${shortM[0].name} now — about ${Math.floor(shortM[0].left)} days left.`, `${shortM[0].name} abhi order karein — ${Math.floor(shortM[0].left)} din baqi.`), L('Raw material will run out soon at the current usage', 'Mojooda istemal par material jald khatam hoga'), 'watch', 'inventory/raw');
+  }
+  if (slow.length) { add('watch', '🐢', L(`${slow.length} home customer${slow.length > 1 ? 's are' : ' is'} taking much less water`, `${slow.length} ghar ke customers ne pani bohat kam kar diya`),
+    L('They took less than half their usual bottles this week. They may be buying from someone else.', 'Is hafte unhon ne aadhe se bhi kam bottles li. Shayad kahin aur se le rahe hain.'),
+    slow.slice(0, 5).map(s => `${s.name} (${s.area || ''}): ${s.before} → ${s.now}`), [[L('Customers', 'Customers'), slow.length]]);
+    A(L(`Ask ${slow[0].name} if everything is fine with the service.`, `${slow[0].name} se service ke bare mein poochein.`), L('This customer took less than half the usual bottles', 'Is customer ne aadhi se kam bottles li'), 'watch', 'home/customers'); }
+  if (riders.length) add('good', '🛵', L(`Best rider: ${riders[0].r.replace(' (Rider)', '')}`, `Behtareen rider: ${riders[0].r.replace(' (Rider)', '')}`),
+    L(`Delivered ${nf(riders[0].q)} bottles to ${riders[0].c} customers worth ${R(riders[0].v)}.`, `${riders[0].c} customers ko ${nf(riders[0].q)} bottles, ${R(riders[0].v)}.`),
+    riders.map(r => `${r.r.replace(' (Rider)', '')}: ${nf(r.q)} ${L('bottles', 'bottles')} · ${R(r.v)}`), [[L('Riders', 'Riders'), riders.length]]);
+  if (dmg) { add(dmg > 10 ? 'watch' : 'good', '🛢️', L(`${dmg} cans damaged or leaking`, `${dmg} cans kharab / leak`), L('Damaged cans are a direct loss. A rising number usually means rough handling or old cans.', 'Kharab cans seedha nuqsan hain. Barhti tadaad ka matlab sakht handling ya purani cans.'), [], [[L('Cans', 'Cans'), dmg]]);
+    if (dmg > 10) A(L('Check can handling on vehicles and retire old cans.', 'Gaariyon par cans ki handling check karein.'), L(`${dmg} cans damaged or leaking`, `${dmg} cans kharab / leak`), 'watch', 'reports/returns'); }
+  for (const p of lowP) A(L(`Fill more ${p.name} — only ${nf(ps[p.id] || 0)} left.`, `${p.name} aur bharein — sirf ${nf(ps[p.id] || 0)} baqi.`), L(`Below the minimum stock of ${p.low_stock}`, `Kam az kam stock ${p.low_stock} se neeche`), 'alert', 'production');
+  if (coll < 95 && recvAll > 0) A(L(`Collect pending payments this week — ${R(recvAll)} is outstanding.`, `Is hafte pending raqam wusool karein — ${R(recvAll)} baqi hai.`), L(`Only ${Math.round(coll)}% of sales came back as cash`, `Sirf ${Math.round(coll)}% sale ka paisa aaya`), 'watch', 'reports/ageing');
+  if (!noPrev && gr > 5 && top) A(L(`Keep extra stock of ${top.k} — its sales are rising.`, `${top.k} ka zyada stock rakhein — sale barh rahi hai.`), L(`${top.k} sold ${R(top.d)} more than before`, `${top.k} pehle se ${R(top.d)} zyada bika`), 'good', 'inventory');
+  if (riders.length > 1) A(L(`Appreciate ${riders[0].r.replace(' (Rider)', '')} — top rider this period.`, `${riders[0].r.replace(' (Rider)', '')} ki hosla afzai karein — is dafa ka behtareen rider.`), L(`${nf(riders[0].q)} bottles, ${R(riders[0].v)}`, `${nf(riders[0].q)} bottles, ${R(riders[0].v)}`), 'good', 'reports/riders');
+  // ---- health score: every point is explained ----
+  const comp = [
+    [L('Sales growth', 'Sale ki barhotri'), Math.max(0, Math.min(25, 15 + gr)), 25, noPrev ? L('no earlier data', 'pehle ka data nahi') : P(gr)],
+    [L('Cash collection', 'Wusooli'), Math.max(0, Math.min(25, coll / 4)), 25, Math.round(coll) + '%'],
+    [L('Profit margin', 'Munafa'), Math.max(0, Math.min(20, mg)), 20, Math.round(mg) + '%'],
+    [L('Overdue customers', 'Late customers'), Math.max(0, 15 - overdue.length * 2 - overLimit.length * 2), 15, overdue.length + ' / ' + overLimit.length + L(' over limit', ' limit se upar')],
+    [L('Production & stock control', 'Production aur stock'), Math.max(0, 15 - badDays.length * 3 - lowP.length * 3 - shortM.filter(m => m.left < 5).length * 2), 15, `${badDays.length} ${L('meter flags', 'meter flags')}, ${lowP.length + shortM.length} ${L('stock alerts', 'stock alerts')}`],
+  ].map(([k, v, mx, why]) => ({ k, v: Math.round(v), mx, why }));
+  const score = comp.reduce((s, c) => s + c.v, 0);
+  const verdict = score >= 75 ? L('Healthy', 'Sehatmand') : score >= 55 ? L('Stable — a few things to fix', 'Theek — kuch cheezen behtar karni hain') : L('Needs attention', 'Fori tawajjo chahiye');
+  const goodN = ins.filter(i => i.type === 'good').length, alertN = ins.filter(i => i.type === 'alert').length;
+  let narrative = L(`From ${dt(from)} to ${dt(to)}, ${ME_COMPANY()} sold ${R(sC)}${noPrev ? '' : ` (${P(gr)} vs the previous ${span} days)`} and collected ${R(cur.recv)}. Estimated profit is ${R(pr)}. `, `${dt(from)} se ${dt(to)} tak sale ${R(sC)} rahi${noPrev ? '' : ` (${P(gr)})`} aur ${R(cur.recv)} wusool hue. Andazan munafa ${R(pr)}. `) +
+    L(`${goodN} things went well and ${alertN} need action now. The most important next step: ${act[0] || 'keep the current routine.'}`, `${goodN} cheezen achi rahin aur ${alertN} par fori kaam chahiye. Sab se zaroori: ${act[0] || 'mojooda routine jari rakhein.'}`);
+  let source = 'rules';
+  if (process.env.ANTHROPIC_API_KEY && process.env.AI_MODEL) {
+    try {
+      const facts = { period: `${from} to ${to}`, sales: sC, previous_sales: sP, growth_pct: Math.round(gr), collected: cur.recv, profit: pr, margin_pct: Math.round(mg), insights: ins.map(i => ({ type: i.type, title: i.title, because: i.because })), actions: act };
+      const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal: AbortSignal.timeout(20000), headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+        body: JSON.stringify({ model: process.env.AI_MODEL, max_tokens: 400, messages: [{ role: 'user', content: `You are a business analyst for a Pakistani RO water plant. Using ONLY these facts, write a 4-5 sentence summary for the owner in ${ur ? 'Roman Urdu' : 'simple English'}. Mention numbers, explain why, end with the single most important action. No headings.\n${JSON.stringify(facts)}` }] }) });
+      const j = await r.json(); const txt = j?.content?.[0]?.text; if (txt) { narrative = txt.trim(); source = 'ai'; }
+    } catch { /* falls back to the built-in summary */ }
+  }
+  return { from, to, prevFrom: pf, prevTo: pt, span, lang: ur ? 'ur' : 'en', score, verdict, comp, narrative, source,
+    kpis: [[L('Sales', 'Sale'), R(sC), noPrev ? L('no earlier data', 'naya data') : P(gr)], [L('Received', 'Wusool'), R(cur.recv), Math.round(coll) + '%'], [L('Profit (est.)', 'Munafa'), R(pr), Math.round(mg) + '%'], [L('Pending', 'Pending'), R(recvAll), overdue.length + L(' overdue', ' late')]],
+    suggestions: sug, insights: ins.sort((a, b) => ({ alert: 0, watch: 1, good: 2 })[a.type] - ({ alert: 0, watch: 1, good: 2 })[b.type]), actions: act,
+    method: L(['Compares this period with the same number of days just before it.', 'Uses only your own entries: batches, meter readings, orders, deliveries, payments, returns, purchases and expenses.', 'Flags a meter gap when metered water is over 6% above logged batches on a day.', '"Overdue" means a balance with no payment in 30 days. "Slowing down" means a home customer took under half of last week\'s bottles.', 'Profit is estimated: sales − (units × product cost) − expenses. Salaries, electricity and rent are spread evenly over the month so one week is not unfairly hit.'],
+      ['Is dafa ko bilkul pichle utne hi dino se compare kiya jata hai.', 'Sirf aap ki apni entries istemal hoti hain: batches, meters, orders, deliveries, payments, returns, purchases, kharche.', 'Agar kisi din meter ka pani logged batches se 6% zyada ho to flag hota hai.', '"Late" = 30 din se payment nahi. "Kam lena" = is hafte pichle hafte se aadhi se kam bottles.', 'Munafa andaza hai: sale − (units × laagat) − kharche. Tankhwah, bijli, kiraya poore mahine par barabar baante jaate hain.']) };
+}));
+let _company = 'The plant'; const ME_COMPANY = () => _company;
+setInterval(async () => { try { _company = (await q("SELECT value FROM settings WHERE key='company'"))[0]?.value || _company; } catch {} }, 60000);
 
 // ---------- distributor portal ----------
 app.get('/api/portal', need('portal'), wrap(async req => {
