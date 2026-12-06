@@ -19,7 +19,7 @@ async function api(path, opts = {}) {
   return j;
 }
 function toast(msg, err) { const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (err ? ' err' : ''); clearTimeout(t._h); t._h = setTimeout(() => t.className = 'toast hidden', err ? 5000 : 2600); }
-function modal(html) { $('#modal-body').innerHTML = html; $('#modal').classList.remove('hidden'); const f = $('#modal-body input,#modal-body select'); if (f) setTimeout(() => f.focus(), 50); }
+function modal(html) { $('#modal').classList.remove('wide'); $('#modal-body').innerHTML = html; $('#modal').classList.remove('hidden'); const f = $('#modal-body input,#modal-body select'); if (f) setTimeout(() => f.focus(), 50); }
 function closeModal() { $('#modal').classList.add('hidden'); }
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
 const formData = f => Object.fromEntries(new FormData(f).entries());
@@ -74,7 +74,7 @@ const ROLE_NAME = { superadmin: 'Super admin (PokitBio)', admin: 'Owner / Admin'
 function shell() {
   const navs = NAV.filter(n => n[3]());
   $('#app').innerHTML = `<div class="shell"><aside class="side" id="side">
-    <div class="brand"><div class="drop">💧</div><div><b>${esc(ME.settings.company || 'RO Plant Demo')}</b><small>Production · Stock · Distributors</small></div></div>
+    <div class="brand">${ME.settings.logo ? `<img class="blogo" src="${ME.settings.logo}" alt="">` : '<div class="drop">💧</div>'}<div><b>${esc(ME.settings.company || 'RO Plant Demo')}</b><small>Production · Stock · Distributors</small></div></div>
     <nav class="nav">${navs.map(n => `<a href="#/${n[0]}" data-r="${n[0]}"><span class="ic">${n[1]}</span>${n[2]}</a>`).join('')}</nav>
     <div class="who"><b>${esc(ME.user.name)}</b>${ROLE_NAME[ME.user.role] || ME.user.role}<div style="margin-top:8px"><a href="#" id="lo" style="color:#93c5fd">Log out</a></div>
     <div class="pb">Powered by <b style="color:#fff">PokitBio</b><br>WhatsApp +92 339 6886174</div></div></aside>
@@ -126,12 +126,8 @@ PAGES.dashboard = async m => {
   m.innerHTML = page('Dashboard', 'Today · ' + dt(d.today) + ' — from the filling line to the distributor’s shop',
     `<a class="btn" href="#/monitor">📡 Live meters</a>${has('orders') ? '<a class="btn p" href="#/orders/new">+ New order</a>' : ''}`) +
     (alerts.length ? `<div class="alert">${alerts.map(a => '⚠️ ' + a).join('<br>')}</div>` : '') +
-    `<div class="grid g4">
-      <div class="card kpi"><div class="l">Sales today</div><div class="v">${rs(d.money.salesToday)}</div><div class="s">Distributors ${rs(d.money.distToday)} · Home ${rs(d.money.homeToday)}<br>Month: ${rs(d.money.salesMonth)}</div></div>
-      <div class="card kpi"><div class="l">Cash received today</div><div class="v green">${rs(d.money.recvToday)}</div><div class="s">Month: ${rs(d.money.recvMonth)}</div></div>
-      <div class="card kpi"><div class="l">Receivable</div><div class="v red">${rs(d.money.receivable + d.money.homeDue)}</div><div class="s">Distributors ${rs(d.money.receivable)} · Home ${rs(d.money.homeDue)}<br>${nf(d.empties + d.home.empties)} empty 19 L cans outside</div></div>
-      <div class="card kpi"><div class="l">Orders waiting</div><div class="v">${(ord.pending || 0) + (ord.approved || 0)}</div><div class="s">${ord.pending || 0} to approve · ${ord.approved || 0} to dispatch · ${ord.dispatched || 0} on road</div></div>
-    </div>
+    `<div id="stats24"><div class="card mut">Loading 24 live stats…</div></div>
+    <div class="dash-h">Plant & analytics</div>
     <div class="grid g2" style="margin-top:14px">
       <div class="card"><h3>Stock & today’s movement <a class="small" href="#/inventory">Inventory →</a></h3><div class="tw"><table>
         <tr><th>Product</th><th class="n">Produced</th><th class="n">To distributors</th><th class="n">Home delivery</th><th class="n">In stock</th></tr>
@@ -156,6 +152,8 @@ PAGES.dashboard = async m => {
         <p class="small mut" style="margin-top:12px">Raw material (preforms, caps, labels, shrink) is deducted automatically for every batch using each product’s recipe. Dispatch reduces finished stock, adds the bill to the distributor’s ledger, and tracks returnable 19 L cans.</p>
         <div class="grid g3 small" style="margin-top:8px"><div><div class="mut">Expenses today</div><b>${rs(d.money.expToday)}</b></div><div><div class="mut">Expenses month</div><b>${rs(d.money.expMonth)}</b></div><div><div class="mut">On the road</div><b>${ord.dispatched || 0} orders</b></div></div></div>
     </div>`;
+  if (!['reports', 'accounts', 'orders.view', 'home'].some(has)) { $('#stats24').remove(); return; }
+  try { $('#stats24').innerHTML = await statsSection(); } catch (e) { $('#stats24').innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; }
 };
 
 PAGES.monitor = async (m, arg) => {
@@ -394,7 +392,7 @@ PAGES.distributor = async (m, id) => {
   const d = await api('/distributors/' + id);
   window._orders = d.orders.map(o => ({ ...o, no: 'SO-' + String(o.id).padStart(4, '0'), items: [], distributor: d.name, phone: d.phone }));
   m.innerHTML = page(esc(d.name), `${esc(d.owner || '')} · ${esc(d.phone || '')} · ${esc(d.area || '')}`,
-    `<a class="btn" href="#/distributors">← Back</a>${has('distributors') ? '<button class="btn" id="ed">Edit / rates</button>' : ''}${d.phone ? `<a class="btn" target="_blank" href="${wa(d.phone, statementText(d))}">📲 WhatsApp statement</a>` : ''}${has('accounts') ? '<button class="btn p" id="pay">+ Receive payment</button>' : ''}`) +
+    `<a class="btn" href="#/distributors">← Back</a>${has('distributors') ? '<button class="btn" id="ed">Edit / rates</button>' : ''}${d.phone ? `<a class="btn" target="_blank" href="${wa(d.phone, statementText(d))}">📲 WhatsApp statement</a>` : ''}${has('orders') || has('accounts') || has('dispatch') ? `<button class="btn" onclick="returnForm('dist',${d.id},'${esc(d.name).replace(/'/g, '')}')">↩ Return</button>` : ''}${has('accounts') ? '<button class="btn p" id="pay">+ Receive payment</button>' : ''}`) +
     `<div class="grid g4"><div class="card kpi"><div class="l">Balance due</div><div class="v ${d.credit_limit && d.balance > d.credit_limit ? 'red' : ''}">${rs(d.balance)}</div><div class="s">Limit ${rs(d.credit_limit)}</div></div>
     <div class="card kpi"><div class="l">Empty 19 L cans held</div><div class="v">${nf(d.empties_held)}</div><div class="s">${has('dispatch') || has('distributors') ? '<a href="#" id="ret">Record return</a>' : ''}</div></div>
     <div class="card kpi"><div class="l">Recent orders</div><div class="v">${d.orders.length}</div><div class="s">${rs(d.orders.filter(o => ['dispatched', 'delivered'].includes(o.status)).reduce((s, o) => s + o.total, 0))} dispatched</div></div>
@@ -455,13 +453,13 @@ window.supPay = id => {
   bindForm('#f', async x => { await api('/supplier-payments', { body: { ...x, supplier_id: id } }); closeModal(); toast('Saved'); route(); });
 };
 
-PAGES.reports = async (m, arg) => {
+PAGES._pl = async (m, arg) => {
   const prevMonth = () => { const d = new Date(ME.today.slice(0, 8) + '01T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() - 1); return d.toISOString().slice(0, 7); };
   const month = arg || (+ME.today.slice(8) <= 10 ? prevMonth() : ME.today.slice(0, 7));
   const d = await api('/reports?month=' + month);
   const mName = new Date(month + '-01T00:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
   const flows = d.sensors.filter(s => s.kind === 'flow');
-  m.innerHTML = page('Monthly report — ' + mName, esc(ME.settings.company) + ' · ' + esc(ME.settings.city || ''), `<input type="month" value="${month}" style="width:auto" onchange="location.hash='#/reports/'+this.value"><button class="btn p" onclick="print()">🖨 Print / PDF</button>`) +
+  m.innerHTML = page('Monthly report — ' + mName, esc(ME.settings.company) + ' · ' + esc(ME.settings.city || ''), `<input type="month" value="${month}" style="width:auto" onchange="location.hash='#/reports/pl:'+this.value"><a class="btn" href="#/reports">← All reports</a><button class="btn p" onclick="print()">🖨 Print / PDF</button>`) +
     `<div class="grid g4"><div class="card kpi"><div class="l">Sales</div><div class="v">${rs(d.pl.sales)}</div><div class="s">Received ${rs(d.received)}</div></div>
     <div class="card kpi"><div class="l">Cost of goods (est.)</div><div class="v">${rs(d.pl.cogs)}</div><div class="s">Material purchases ${rs(d.purchases)}</div></div>
     <div class="card kpi"><div class="l">Expenses</div><div class="v">${rs(d.pl.expenses)}</div></div>
@@ -482,7 +480,11 @@ PAGES.settings = async (m, arg) => {
   const d = await api('/admin');
   let body = '';
   if (tab === 'company') body = `<div class="card" style="max-width:560px"><form id="f"><label class="f"><span>Plant / company name</span><input name="company" value="${esc(ME.settings.company)}"></label>
+    <label class="f"><span>Address (shown on reports & bills)</span><input name="address" value="${esc(ME.settings.address || '')}" placeholder="Plot 12, Industrial Estate, Sargodha Road"></label>
     <div class="fr"><label class="f"><span>City</span><input name="city" value="${esc(ME.settings.city || '')}"></label><label class="f"><span>Phone</span><input name="phone" value="${esc(ME.settings.phone || '')}"></label></div>
+    <label class="f"><span>Plant logo (printed on every PDF report)</span></label>
+    <div class="row" style="margin:-4px 0 14px"><img id="lgprev" src="${ME.settings.logo || '/icon.svg'}" style="width:64px;height:64px;object-fit:contain;border:1px solid var(--line);border-radius:10px;padding:4px;background:#fff">
+      <label class="btn">📷 Upload logo<input type="file" accept="image/*" id="lgfile" style="display:none"></label>${ME.settings.logo ? '<button type="button" class="btn r" id="lgdel">Remove</button>' : ''}</div>
     <button class="btn p" type="submit">Save</button></form>
     <hr style="border:none;border-top:1px solid var(--line);margin:18px 0"><div class="small mut">Demo tools</div><button class="btn r" id="reset" style="margin-top:8px">Reset demo data</button><div class="small mut" style="margin-top:6px">Clears everything and reloads fresh sample data for 30 days.</div></div>`;
   if (tab === 'users') body = `<div class="card"><h3>Logins & roles <button class="btn sm p" id="nu">+ Add login</button></h3><table><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th><th></th></tr>
@@ -500,7 +502,11 @@ PAGES.settings = async (m, arg) => {
     `<div class="tabs">${[['company', 'Company'], ['users', 'Logins & roles'], ['products', 'Products & recipes'], ['devices', 'Meters & cameras']].map(t => `<a href="#/settings/${t[0]}" class="${tab === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>` + body;
   window._adm = d;
   if (tab === 'company') {
-    bindForm('#f', async x => { await api('/settings', { method: 'PUT', body: x }); ME.settings = { ...ME.settings, ...x }; toast('Saved'); shell(); route(); });
+    bindForm('#f', async x => { delete x.lgfile; await api('/settings', { method: 'PUT', body: x }); ME.settings = { ...ME.settings, ...x }; toast('Saved'); shell(); route(); });
+    $('#lgfile').onchange = e => { const f = e.target.files[0]; if (!f) return; const rd = new FileReader();
+      rd.onload = () => { const im = new Image(); im.onload = async () => { const k = Math.min(1, 360 / Math.max(im.width, im.height)), cv = document.createElement('canvas'); cv.width = Math.round(im.width * k); cv.height = Math.round(im.height * k); cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height);
+        const data = cv.toDataURL('image/png'); try { await api('/settings', { method: 'PUT', body: { logo: data } }); ME.settings.logo = data; toast('Logo saved'); shell(); route(); } catch (err) { toast(err.message, true); } }; im.src = rd.result; }; rd.readAsDataURL(f); };
+    const del = $('#lgdel'); if (del) del.onclick = async () => { await api('/settings', { method: 'PUT', body: { logo: '' } }); ME.settings.logo = ''; toast('Logo removed'); shell(); route(); };
     $('#reset').onclick = async () => { if (!confirm('Reset ALL data to fresh demo data?')) return; toast('Resetting… (takes a few seconds)'); try { await api('/demo/reset', { body: {} }); location.reload(); } catch (e) { toast(e.message, true); } };
   }
   if (tab === 'users') $('#nu').onclick = () => {
@@ -796,7 +802,7 @@ PAGES.customer = async (m, arg) => {
   const billMsg = `Assalam o Alaikum ${c.name},\n${ME.settings.company} — ${mName} ka bill\n\nBottles: ${c.month_qty} (${c.product})\nIs mahine ka bill: ${rs(c.bill)}\nPichla baqaya: ${rs(c.previous)}\nWusool: ${rs(c.paid)}\nKul baqaya: ${rs(c.closing)}\n${c.returnable ? `Khali bottle aap ke paas: ${c.empties_held}\n` : ''}\nShukriya!`;
   const rows = [...c.deliveries.map(x => ({ day: x.day, t: 'd', x })), ...c.payments.map(x => ({ day: x.day, t: 'p', x }))].sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0);
   m.innerHTML = page(esc(c.name), `${esc(c.address || '')} · ${esc(c.phone || '')}${c.rider ? ' · 🛵 ' + esc(c.rider) : ''}`,
-    `<a class="btn" href="${has('route') ? '#/route/allc' : '#/home/customers'}">← Back</a><button class="btn" onclick='custForm(window._cust)'>Edit</button><a class="btn g" href="${has('route') ? '#/route' : '#/home/route'}" onclick="window._rq='${esc(c.name).replace(/'/g, '')}'">Deliver</a><button class="btn p" onclick="custPay(${c.id})">+ Payment</button>`) +
+    `<a class="btn" href="${has('route') ? '#/route/allc' : '#/home/customers'}">← Back</a><button class="btn" onclick='custForm(window._cust)'>Edit</button>${has('home') || has('accounts') ? `<button class="btn" onclick="returnForm('cust',${c.id},'${esc(c.name).replace(/'/g, '')}')">↩ Return</button>` : ''}<a class="btn g" href="${has('route') ? '#/route' : '#/home/route'}" onclick="window._rq='${esc(c.name).replace(/'/g, '')}'">Deliver</a><button class="btn p" onclick="custPay(${c.id})">+ Payment</button>`) +
     `<div class="grid g4"><div class="card kpi"><div class="l">Balance due now</div><div class="v ${c.balance > 0 ? 'red' : 'green'}">${rs(c.balance)}</div><div class="s">${c.usual_qty} × ${esc(c.product || '')} @ ${rs(c.rate)} · ${schedText(c)}</div></div>
     <div class="card kpi"><div class="l">${mName} bottles</div><div class="v">${nf(c.month_qty)}</div><div class="s">Bill ${rs(c.bill)}</div></div>
     <div class="card kpi"><div class="l">Paid in ${mName.split(' ')[0]}</div><div class="v green">${rs(c.paid)}</div></div>
@@ -810,6 +816,199 @@ PAGES.customer = async (m, arg) => {
         : `<tr><td style="white-space:nowrap">${dt(r.day)}</td><td class="green">Payment · ${esc(r.x.method || '')}<div class="small mut">${esc(r.x.note || '')}</div></td><td></td><td class="hide-m"></td><td></td><td class="n green b">${rs(r.x.amount)}</td><td class="hide-m"></td></tr>`).join('')}
       <tr><th></th><th>Total</th><th class="n">${nf(c.month_qty)}</th><th class="n hide-m">${nf(c.deliveries.reduce((s, x) => s + x.empties, 0))}</th><th class="n">${rs(c.bill)}</th><th class="n">${rs(c.paid)}</th><th class="hide-m"></th></tr>
       <tr><th></th><th>Balance at end of month</th><th></th><th class="hide-m"></th><th class="n" colspan=2 style="font-size:16px">${rs(c.closing)}</th><th class="hide-m"></th></tr></table></div></div>`;
+};
+
+window.returnForm = (type, id, name) => {
+  modal(`<h2>Sale return — ${esc(name)}</h2><form id="f">
+    <div class="fr"><label class="f"><span>Product</span><select name="product_id">${ME.products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></label>
+    <label class="f"><span>Quantity returned</span><input name="qty" type="number" min="1" required></label></div>
+    <label class="f"><span>Reason</span><select name="reason"><option>Extra stock returned</option><option>Wrong product</option><option>Damaged / leaking</option><option>Broken can</option><option>Quality complaint</option></select></label>
+    <div class="small mut" style="margin-bottom:10px">Returns are credited to the ${type === 'dist' ? 'distributor' : 'customer'}’s account at their rate. Good stock goes back into the store; damaged / leaking / broken is recorded as damaged.</div>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal()">Cancel</button><button class="btn p" type="submit">Save return</button></div></form>`);
+  bindForm('#f', async x => { const r = await api('/returns', { body: { ...x, party_type: type, party_id: id } }); closeModal(); toast('Return saved — ' + rs(r.amount) + ' credited'); route(); });
+};
+// ---------- 24 live stats (dashboard) ----------
+const pct = v => Math.max(0, Math.min(1, +v || 0));
+function vizSpark(series, color) {
+  const W = 120, H = 34, mx = Math.max(1, ...series.map(Math.abs)), mn = Math.min(0, ...series);
+  const pts = series.map((v, i) => [series.length > 1 ? i * W / (series.length - 1) : W / 2, H - 3 - (v - mn) / (mx - mn || 1) * (H - 8)]);
+  const line = pts.map(p => p.map(n => n.toFixed(1)).join(',')).join(' ');
+  return `<svg viewBox="0 0 ${W} ${H}" class="viz"><polygon points="0,${H} ${line} ${W},${H}" fill="${color}" opacity=".14"/><polyline points="${line}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>${pts.length ? `<circle cx="${pts[pts.length - 1][0]}" cy="${pts[pts.length - 1][1]}" r="3" fill="${color}"/>` : ''}</svg>`;
+}
+function vizBars(series, color) {
+  const W = 120, H = 34, n = Math.max(1, series.length), mx = Math.max(1, ...series.map(Math.abs)), bw = W / n;
+  return `<svg viewBox="0 0 ${W} ${H}" class="viz">${series.map((v, i) => { const h = Math.max(1.5, Math.abs(v) / mx * (H - 4)); return `<rect x="${(i * bw + bw * .15).toFixed(1)}" y="${(H - h).toFixed(1)}" width="${(bw * .7).toFixed(1)}" height="${h.toFixed(1)}" rx="1.5" fill="${v < 0 ? '#dc2626' : color}" opacity="${i === n - 1 ? 1 : .55}"/>`; }).join('')}</svg>`;
+}
+function vizRing(frac, color) {
+  const r = 15, c = 2 * Math.PI * r, f = pct(frac);
+  return `<svg viewBox="0 0 40 40" class="viz ring"><circle cx="20" cy="20" r="${r}" fill="none" stroke="#eef2f7" stroke-width="5"/><circle cx="20" cy="20" r="${r}" fill="none" stroke="${color}" stroke-width="5" stroke-linecap="round" stroke-dasharray="${(c * f).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 20 20)"/><text x="20" y="23.5" text-anchor="middle" font-size="10" font-weight="700" fill="#14213d">${Math.round(f * 100)}%</text></svg>`;
+}
+const vizProg = (frac, color) => `<div class="pbar"><i style="width:${(pct(frac) * 100).toFixed(0)}%;background:${color}"></i></div><div class="small mut" style="margin-top:3px">${Math.round(pct(frac) * 100)}%</div>`;
+const vizH = (items, color) => { const mx = Math.max(1, ...items.map(x => x[1])); return items.length ? items.map(([k, v]) => `<div class="hb"><span>${esc(k)}</span><i style="width:${(v / mx * 100).toFixed(0)}%;background:${color}"></i><b>${nf(v)}</b></div>`).join('') : '<div class="small mut">No cash collected yet</div>'; };
+function statTile(t, color, idx) {
+  const val = t.rs ? rs(t.value) : nf(t.value, t.dec || 0);
+  const viz = t.viz === 'spark' ? vizSpark(t.series, color) : t.viz === 'bars' ? vizBars(t.series, color) : t.viz === 'ring' ? vizRing(t.frac, color) : t.viz === 'prog' ? vizProg(t.frac, color) : t.viz === 'hbar' ? vizH(t.items, color) : '';
+  return `<div class="stat ${t.viz}" role="button" tabindex="0" onclick="openStat(${idx - 1})" style="--c:${color}"><div class="sn">${idx}</div><div class="sl">${esc(t.label)}</div>
+    <div class="sv ${t.bad ? 'red' : t.good ? 'green' : ''}">${val}</div>${viz ? `<div class="sz">${viz}</div>` : ''}<div class="ss">${esc(t.note || '')}</div><div class="tap">Tap for details ›</div></div>`;
+}
+async function statsSection() {
+  const s = await api('/stats'); let i = 0;
+  window._stats = s.groups.flatMap(g => g.tiles.map(t => ({ ...t, color: g.color, group: g.name })));
+  return `<div class="stats-head"><div><b>24 live stats</b> <span class="live">LIVE</span></div><span class="small mut">Tap any stat for its chart & details</span></div>` +
+    s.groups.map(g => `<div class="sgroup"><div class="sgname" style="color:${g.color}">● ${esc(g.name)}</div><div class="sgrid">${g.tiles.map(t => statTile(t, g.color, ++i)).join('')}</div></div>`).join('');
+}
+
+// ---------- stat pop-up (tap a mini chart) ----------
+function bigChart(labels, vals, color, type) {
+  const W = 680, H = 250, L = 54, B = 34, T = 26, n = Math.max(1, vals.length);
+  const mx = Math.max(1, ...vals), mn = Math.min(0, ...vals), sy = v => T + (mx - v) / (mx - mn || 1) * (H - T - B), bw = (W - L - 8) / n;
+  const short = v => Math.abs(v) >= 1e5 ? (v / 1e5).toFixed(1) + 'L' : Math.abs(v) >= 1e3 ? (v / 1e3).toFixed(Math.abs(v) >= 1e4 ? 0 : 1) + 'k' : String(Math.round(v * 10) / 10);
+  let g = '';
+  for (let i = 0; i <= 4; i++) { const v = mn + (mx - mn) * i / 4, y = sy(v); g += `<line x1="${L}" x2="${W - 4}" y1="${y}" y2="${y}" stroke="#eef2f7"/><text x="${L - 6}" y="${y + 4}" font-size="11" text-anchor="end" fill="#94a3b8">${short(v)}</text>`; }
+  const step = Math.ceil(n / 12);
+  labels.forEach((l, i) => { if (i % step === 0 || i === n - 1) g += `<text x="${L + i * bw + bw / 2}" y="${H - 12}" font-size="10.5" text-anchor="middle" fill="#64748b">${esc(l)}</text>`; });
+  if (type === 'bars') vals.forEach((v, i) => { const y = sy(Math.max(v, 0)), h = Math.abs(sy(v) - sy(0)); g += `<rect x="${L + i * bw + bw * .14}" y="${y}" width="${bw * .72}" height="${Math.max(1.5, h)}" rx="3" fill="${v < 0 ? '#dc2626' : color}" opacity="${i === n - 1 ? 1 : .7}"><title>${esc(labels[i])}: ${nf(v)}</title></rect>${n <= 14 ? `<text x="${L + i * bw + bw / 2}" y="${y - 5}" font-size="10" text-anchor="middle" fill="#334155" font-weight="600">${short(v)}</text>` : ''}`; });
+  else { const pts = vals.map((v, i) => [L + i * bw + bw / 2, sy(v)]); const line = pts.map(p => p.join(',')).join(' ');
+    g += `<polygon points="${pts[0][0]},${sy(mn)} ${line} ${pts[pts.length - 1][0]},${sy(mn)}" fill="${color}" opacity=".12"/><polyline points="${line}" fill="none" stroke="${color}" stroke-width="3" stroke-linejoin="round"/>` +
+      pts.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="${i === n - 1 ? 5 : 3.5}" fill="#fff" stroke="${color}" stroke-width="2.5"><title>${esc(labels[i])}: ${nf(vals[i])}</title></circle>${n <= 14 ? `<text x="${p[0]}" y="${p[1] - 10}" font-size="10" text-anchor="middle" fill="#334155" font-weight="600">${short(vals[i])}</text>` : ''}`).join(''); }
+  return `<svg viewBox="0 0 ${W} ${H}" class="bigchart">${g}</svg>`;
+}
+window.openStat = i => {
+  const t = window._stats[i], c = t.color, val = t.rs ? rs(t.value) : nf(t.value, t.dec || 0);
+  let body = '';
+  if (t.series && t.labels) body += `<div class="pop-chart">${bigChart(t.labels, t.series, c, t.viz === 'bars' ? 'bars' : 'line')}</div>`;
+  if (t.viz === 'ring') body += `<div class="pop-ring">${vizRing(t.frac, c).replace('class="viz ring"', 'class="bigring"')}<div><div class="b" style="font-size:22px">${Math.round(pct(t.frac) * 100)}%</div><div class="mut">${esc(t.note)}</div></div></div>`;
+  if (t.viz === 'prog') body += `<div style="margin:6px 0 14px"><div class="pbar" style="height:16px"><i style="width:${(pct(t.frac) * 100).toFixed(0)}%;background:${c}"></i></div><div class="row" style="justify-content:space-between;margin-top:6px"><b>${Math.round(pct(t.frac) * 100)}%</b><span class="mut">${esc(t.note)}</span></div></div>`;
+  if (t.viz === 'hbar') body += `<div class="pop-h">${t.items.length ? t.items.map(([k, v]) => { const mx = Math.max(...t.items.map(x => x[1])); return `<div class="hb2"><span>${esc(k)}</span><div><i style="width:${(v / mx * 100).toFixed(0)}%;background:${c}"></i></div><b>${rs(v)}</b></div>`; }).join('') : '<div class="mut">No cash collected by riders yet today.</div>'}</div>`;
+  if (t.parts && t.parts.length) body += `<table class="pop-t">${t.parts.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n b">${typeof v === 'number' ? nf(v) : esc(v)}</td></tr>`).join('')}</table>`;
+  if (t.list) body += `<div class="pop-lh">${esc(t.listTitle || '')} <span class="mut">(${t.list.length})</span></div><div class="pop-list">${t.list.length ? t.list.map(([k, v], j) => `<div><span class="pl-n">${j + 1}.</span><span class="pl-k">${esc(k)}</span><b>${esc(v)}</b></div>`).join('') : '<div class="mut">Nothing here — all good ✅</div>'}</div>`;
+  modal(`<div class="pop" style="--c:${c}"><button class="pop-x" onclick="closeModal()" aria-label="Close">✕</button>
+    <div class="pop-g" style="color:${c}">● ${esc(t.group)} · stat ${i + 1} of 24</div><h2 style="margin:4px 0 2px">${esc(t.label)}</h2>
+    <div class="pop-v ${t.bad ? 'red' : t.good ? 'green' : ''}">${val}</div><div class="mut" style="margin-bottom:12px">${esc(t.note || '')}</div>${body}
+    <div class="row" style="justify-content:space-between;margin-top:16px"><div class="row"><button class="btn sm" ${i ? '' : 'disabled'} onclick="openStat(${i - 1})">‹ Prev</button><button class="btn sm" ${i < 23 ? '' : 'disabled'} onclick="openStat(${i + 1})">Next ›</button></div>
+    <div class="row"><button class="btn" onclick="closeModal()">Close</button><a class="btn p" href="#/${t.link}" onclick="closeModal()">Open full report →</a></div></div></div>`);
+  $('#modal').classList.add('wide');
+};
+
+// ---------- beautiful PDF (letterhead) ----------
+window.printReport = () => {
+  const s = window._repShaped, r = window._rep, st = window._repSt || {};
+  if (!s || !r) return toast('Press View Report first', true);
+  const set = ME.settings, logo = set.logo || '/icon.svg', wide = s.cols.length > 7;
+  const sums = s.cols.filter(c => c.k in s.tot && c.k !== '_n').slice(0, 3);
+  const period = REP_NODATE.has(r.key) ? 'As of ' + dLong(ME.today) : `${dLong(r.from)} — ${dLong(r.to)}`;
+  const now = new Date().toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const filt = [st.type && st.type !== 'detail' ? GROUPS.find(g => g[0] === st.type)[1] : 'Detail', st.user ? 'User: ' + st.user : 'All users', st.sort === 'bill' ? 'Sorted by bill no' : 'Sorted by date'];
+  const isNum = c => ['rs', 'n', 'pct'].includes(c.t);
+  let el = document.getElementById('printdoc'); if (!el) { el = document.createElement('div'); el.id = 'printdoc'; document.body.appendChild(el); }
+  el.innerHTML = `<style>@page{size:A4 ${wide ? 'landscape' : 'portrait'};margin:11mm 10mm 15mm;
+      @bottom-left{content:${JSON.stringify((set.company || '') + ' · ' + r.title)};font:8pt system-ui;color:#64748b}
+      @bottom-right{content:"Page " counter(page) " of " counter(pages);font:8pt system-ui;color:#64748b}
+      @bottom-center{content:"Powered by PokitBio · +92 339 6886174";font:8pt system-ui;color:#94a3b8}}</style>
+    <div class="pd-head"><img src="${logo}" alt=""><div class="pd-co"><div class="pd-name">${esc(set.company || '')}</div>
+      <div class="pd-addr">${esc([set.address, set.city].filter(Boolean).join(', '))}${set.phone ? ' · ☎ ' + esc(set.phone) : ''}</div></div>
+      <div class="pd-meta"><div class="pd-doc">${esc(r.title)}</div><div>${esc(period)}</div><div class="pd-small">Printed ${esc(now)} · by ${esc(ME.user.name)}</div></div></div>
+    <div class="pd-band"><span>${esc(r.title)}${st.type && st.type !== 'detail' && !r.nogroup ? ' — ' + esc(GROUPS.find(g => g[0] === st.type)[1]) : ''}</span><span>${esc(period)}</span></div>
+    <div class="pd-cards"><div><small>Records</small><b>${nf(s.rows.length)}</b></div>${sums.map(c => `<div><small>${esc(c.l)}</small><b>${c.t === 'rs' ? 'Rs ' : ''}${fmtCell(s.tot[c.k], c.t === 'pct' ? 'n' : c.t)}</b></div>`).join('')}
+      <div class="pd-f"><small>Filters</small><span>${filt.map(esc).join(' · ')}</span></div></div>
+    <table class="pd-t"><thead><tr><th>#</th>${s.cols.map(c => `<th class="${isNum(c) ? 'n' : ''}">${esc(c.l)}</th>`).join('')}</tr></thead><tbody>
+      ${s.rows.map((x, i) => `<tr><td class="pd-i">${i + 1}</td>${s.cols.map(c => `<td class="${isNum(c) ? 'n' : ''}">${fmtCell(x[c.k], c.t)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${s.cols.length + 1}" style="text-align:center;padding:20px">No records</td></tr>`}</tbody>
+      ${Object.keys(s.tot).length && s.rows.length ? `<tfoot><tr><td></td>${s.cols.map((c, i) => `<td class="${isNum(c) ? 'n' : ''}">${c.k in s.tot ? fmtCell(s.tot[c.k], c.t === 'pct' ? 'n' : c.t) : i === 0 ? 'TOTAL' : ''}</td>`).join('')}</tr></tfoot>` : ''}</table>
+    <div class="pd-sign"><div>Prepared by</div><div>Checked by</div><div>Approved by</div></div>
+    <div class="pd-foot">This is a computer-generated report from ${esc(set.company || '')}'s management system · Powered by <b>PokitBio</b> · WhatsApp +92 339 6886174</div>`;
+  document.body.classList.add('printing');
+  const done = () => { document.body.classList.remove('printing'); window.removeEventListener('afterprint', done); };
+  window.addEventListener('afterprint', done);
+  const img = el.querySelector('img');
+  const go = () => setTimeout(() => window.print(), 60);
+  if (img.complete) go(); else { img.onload = go; img.onerror = go; }
+};
+
+// ---------- reports centre ----------
+const REP_LIST = [['summary', 'Operation Summary'], ['sales', 'Sale Report'], ['recovery', 'Recovery Report'], ['returns', 'Sale Return Report'], ['orders', 'Sale Order Report'],
+  ['purchases', 'Purchase Report'], ['ledger', 'Party Ledger / Invoice'], ['performance', 'Customer Performance'], ['itemledger', 'Item Ledger'], ['parties', 'Parties List Report'],
+  ['stock', 'Stock Report'], ['ageing', 'Receivable Ageing'], ['payables', 'Payables Report'], ['expenses', 'Expense Report'], ['riders', 'Rider Performance'], ['production', 'Production Report'], ['pl', 'Monthly Profit & Loss']];
+const REP_NODATE = new Set(['parties', 'stock', 'ageing', 'payables']);
+const GROUPS = [['detail', 'Detail'], ['user', 'User Wise'], ['party', 'Customer Wise'], ['item', 'Item Wise'], ['zone', 'Zone Wise'], ['category', 'Category Wise']];
+window._rs = null;
+const dLong = d => d ? new Date(String(d).slice(0, 10) + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }).replace(/ /g, '-') : '';
+function fmtCell(v, t) {
+  if (v === null || v === undefined || v === '') return '';
+  if (t === 'd') return dLong(v);
+  if (t === 'rs') return (v < 0 ? '−' : '') + nf(Math.abs(v));
+  if (t === 'n') return nf(v, 2);
+  if (t === 'pct') return `<span class="${v < 0 ? 'red' : 'green'}">${v > 0 ? '+' : ''}${v}%</span>`;
+  return esc(v);
+}
+function shapeReport(r, st) {
+  let rows = r.rows.slice(), cols = r.cols;
+  if (st.user) rows = rows.filter(x => (x.user || '') === st.user);
+  if (!r.keepOrder) rows.sort((a, b) => st.sort === 'bill' ? String(a.bill || '').localeCompare(String(b.bill || ''), 'en', { numeric: true }) : String(a.day || '').localeCompare(String(b.day || '')) || String(a.bill || '').localeCompare(String(b.bill || ''), 'en', { numeric: true }));
+  if (st.type !== 'detail' && !r.nogroup) {
+    const key = st.type === 'item' && r.itemKey ? r.itemKey : st.type, sums = cols.filter(c => c.sum), acc = {};
+    for (const x of rows) { const g = x[key] || '—'; const a = acc[g] ||= { _g: g, _n: 0 }; a._n++; sums.forEach(c => a[c.k] = (a[c.k] || 0) + (+x[c.k] || 0)); }
+    const label = (r.groupLabels && r.groupLabels[st.type]) || GROUPS.find(g => g[0] === st.type)[1];
+    rows = Object.values(acc).sort((a, b) => (b[sums.find(c => c.t === 'rs')?.k || sums[0]?.k] || 0) - (a[sums.find(c => c.t === 'rs')?.k || sums[0]?.k] || 0));
+    cols = [{ k: '_g', l: label.replace(' Wise', '').replace('Customer', 'Customer') }, { k: '_n', l: 'Entries', t: 'n', sum: true }, ...sums];
+  }
+  const tot = {}; cols.filter(c => c.sum).forEach(c => tot[c.k] = rows.reduce((s, x) => s + (+x[c.k] || 0), 0));
+  return { rows, cols, tot };
+}
+function repTable(r, st) {
+  const { rows, cols, tot } = shapeReport(r, st);
+  window._repShaped = { rows, cols, tot };
+  if (r.needParty) return '<div class="alert info">Choose a customer or distributor above, then press <b>View Report</b>.</div>';
+  return `<div class="tw"><table class="rtab"><thead><tr><th class="n">#</th>${cols.map(c => `<th class="${['rs', 'n', 'pct'].includes(c.t) ? 'n' : ''}">${esc(c.l)}</th>`).join('')}</tr></thead><tbody>
+    ${rows.map((x, i) => `<tr><td class="n mut">${i + 1}</td>${cols.map(c => `<td class="${['rs', 'n', 'pct'].includes(c.t) ? 'n' : ''} ${c.t === 'rs' && x[c.k] < 0 ? 'red' : ''}">${fmtCell(x[c.k], c.t)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${cols.length + 1}" class="mut" style="text-align:center;padding:24px">No records for these filters</td></tr>`}
+    </tbody>${Object.keys(tot).length && rows.length ? `<tfoot><tr><th></th>${cols.map((c, i) => `<th class="n">${c.k in tot ? fmtCell(tot[c.k], c.t === 'pct' ? 'n' : c.t) : i === 0 ? 'Total' : ''}</th>`).join('')}</tr></tfoot>` : ''}</table></div>
+    <div class="small mut" style="margin-top:6px">${rows.length} rows</div>`;
+}
+window.repExcel = () => {
+  const s = window._repShaped, r = window._rep; if (!s) return;
+  const cell = v => { const t = String(v ?? '').replace(/<[^>]+>/g, ''); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  const lines = [[ME.settings.company], [r.title], [REP_NODATE.has(r.key) ? 'As of ' + dLong(ME.today) : `From ${dLong(r.from)} to ${dLong(r.to)}`], [],
+    s.cols.map(c => c.l), ...s.rows.map(x => s.cols.map(c => c.t === 'd' ? dLong(x[c.k]) : x[c.k])), s.cols.map((c, i) => c.k in s.tot ? s.tot[c.k] : i === 0 ? 'Total' : '')];
+  const blob = new Blob(['﻿' + lines.map(l => l.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `${r.title.replace(/[^\w]+/g, '_')}_${r.from}_${r.to}.csv`; document.body.appendChild(a); a.click(); a.remove();
+};
+PAGES.reports = async (m, arg) => {
+  const [key, extra] = (arg || 'summary').split(':');
+  if (key === 'pl') return PAGES._pl(m, extra);
+  const meta = window._rmeta ||= await api('/rep-meta');
+  const st = window._rs ||= { from: ME.today.slice(0, 8) + '01', to: ME.today, user: '', type: 'detail', sort: 'date', party: '', item: '' };
+  const label = REP_LIST.find(r => r[0] === key)?.[1] || 'Report';
+  const nod = REP_NODATE.has(key), grp = !['summary', 'ledger', 'itemledger', 'riders', 'performance'].includes(key);
+  m.innerHTML = page('Reports', esc(ME.settings.company) + ' · ' + REP_LIST.length + ' reports') + `<div class="rep">
+    <div class="rep-side card"><select class="rep-sel" onchange="location.hash='#/reports/'+this.value">${REP_LIST.map(r => `<option value="${r[0]}" ${r[0] === key ? 'selected' : ''}>${r[1]}</option>`).join('')}</select>
+      <div class="rep-list">${REP_LIST.map(r => `<a href="#/reports/${r[0]}" class="${r[0] === key ? 'on' : ''}">${r[1]}</a>`).join('')}</div></div>
+    <div class="rep-main card"><div class="rep-title">${label}</div>
+      <form class="rep-f" id="rf">
+        ${nod ? '' : `<div class="fr"><label class="f"><span>Start Date</span><input type="date" name="from" value="${st.from}"></label><label class="f"><span>End Date</span><input type="date" name="to" value="${st.to}"></label></div>
+        <div class="chips" style="margin:-4px 0 10px">${[['Today', ME.today, ME.today], ['Yesterday', addD(ME.today, -1), addD(ME.today, -1)], ['Last 7 days', addD(ME.today, -6), ME.today], ['This month', ME.today.slice(0, 8) + '01', ME.today], ['Last 30 days', addD(ME.today, -29), ME.today]].map(([l, a, b]) => `<button type="button" class="chip" onclick="rq('${a}','${b}')">${l}</button>`).join('')}</div>`}
+        ${key === 'ledger' ? `<label class="f"><span>Customer / distributor</span><select name="party"><option value="">— choose —</option>${meta.parties.map(p => `<option value="${p.id}" ${st.party === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}
+        ${key === 'itemledger' ? `<label class="f"><span>Item</span><select name="item"><option value="">All items (summary)</option>${meta.items.map(p => `<option value="${p.id}" ${+st.item === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}
+        ${grp || key === 'performance' ? `<label class="f"><span>User</span><select name="user"><option value="">--Select User--</option>${meta.users.map(u => `<option ${st.user === u ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></label>` : ''}
+        ${grp ? `<div class="rrow"><span class="rl">Type:</span>${GROUPS.map(([v, l]) => `<label class="rad"><input type="radio" name="type" value="${v}" ${st.type === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
+          <div class="rrow"><span class="rl">Sort By:</span><label class="rad"><input type="radio" name="sort" value="date" ${st.sort === 'date' ? 'checked' : ''}>Datewise</label><label class="rad"><input type="radio" name="sort" value="bill" ${st.sort === 'bill' ? 'checked' : ''}>Bill No Wise</label></div>` : ''}
+        <div class="row rbtns"><button type="button" class="btn" onclick="printReport()">🖨 Save PDF</button><button type="button" class="btn" onclick="repExcel()">📊 Save Excel</button><button class="btn p" type="submit">View Report</button></div>
+      </form>
+      <div class="rep-out" id="rout"><div class="mut">Loading…</div></div></div></div>`;
+  window.rq = (a, b) => { const f = $('#rf'); f.from.value = a; f.to.value = b; f.requestSubmit(); };
+  const run = async () => {
+    const f = $('#rf'), fd = new FormData(f);
+    for (const k of ['from', 'to', 'user', 'type', 'sort', 'party', 'item']) if (fd.has(k)) st[k] = fd.get(k);
+    if (!grp) st.type = st.type || 'detail';
+    const qs = new URLSearchParams({ from: st.from, to: st.to, party: st.party || '', item: st.item || '' });
+    $('#rout').innerHTML = '<div class="mut">Loading…</div>';
+    try {
+      const r = await api(`/rep/${key}?${qs}`); r.key = key; r.title = r.title || label; window._rep = r;
+      const stv = grp ? st : { ...st, type: 'detail', user: key === 'performance' ? st.user : '' }; window._repSt = { ...stv };
+      $('#rout').innerHTML = `<div class="rep-head"><b>${esc(ME.settings.company)}</b><div class="rh-t">${esc(r.title)}${stv.type !== 'detail' ? ' — ' + GROUPS.find(g => g[0] === stv.type)[1] : ''}</div>
+        <div class="small mut">${nod ? 'As of ' + dLong(ME.today) : `From ${dLong(r.from)} to ${dLong(r.to)}`}${stv.user ? ' · User: ' + esc(stv.user) : ''} · Printed ${dLong(ME.today)}</div></div>` + repTable(r, stv);
+    } catch (e) { $('#rout').innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; }
+  };
+  bindForm('#rf', run);
+  run();
 };
 
 // ---------- boot ----------

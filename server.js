@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS deliveries (id serial PRIMARY KEY, customer_id int RE
   qty int NOT NULL DEFAULT 0, empties int DEFAULT 0, rate int DEFAULT 0, amount int DEFAULT 0, rider_name text, created_at timestamptz DEFAULT now());
 CREATE INDEX IF NOT EXISTS deliveries_cust ON deliveries(customer_id, day);
 CREATE TABLE IF NOT EXISTS cust_payments (id serial PRIMARY KEY, customer_id int REFERENCES customers(id) ON DELETE CASCADE, day date NOT NULL, amount int NOT NULL, method text, note text, user_name text, created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS returns (id serial PRIMARY KEY, day date NOT NULL, party_type text NOT NULL, party_id int NOT NULL, product_id int REFERENCES products(id), qty int NOT NULL,
+  rate int DEFAULT 0, amount int DEFAULT 0, reason text, restock boolean DEFAULT true, user_name text, created_at timestamptz DEFAULT now());
 CREATE TABLE IF NOT EXISTS expenses (id serial PRIMARY KEY, day date NOT NULL, category text NOT NULL, amount int NOT NULL, method text DEFAULT 'Cash', note text, user_name text);
 `;
 
@@ -243,12 +245,14 @@ async function seed(c) {
 async function migrate() {
   await pool.query(SCHEMA);
   await pool.query('ALTER TABLE customers ADD COLUMN IF NOT EXISTS next_date date');
+  await pool.query("INSERT INTO settings VALUES ('address','Plot 12, Small Industrial Estate, Sargodha Road') ON CONFLICT DO NOTHING");
   await pool.query('ALTER TABLE products ADD COLUMN IF NOT EXISTS home_price int');
   await pool.query("UPDATE products SET home_price = CASE WHEN litres >= 19 THEN 150 WHEN litres >= 12 THEN 80 END WHERE home_price IS NULL AND unit = 'can'");
   const n = (await q('SELECT count(*)::int n FROM users'))[0].n;
   if (!n) { await tx(seed); console.log('Demo data loaded'); }
   const hc = (await q('SELECT count(*)::int n FROM customers'))[0].n;
   if (!hc && !(await q("SELECT 1 FROM settings WHERE key='home_seeded'")).length) { await tx(async c => { await seedHome(c); await c.query("INSERT INTO settings VALUES ('home_seeded','1') ON CONFLICT DO NOTHING"); }); console.log('Home delivery demo data loaded'); }
+  if (!(await q("SELECT 1 FROM settings WHERE key='extras_seeded'")).length) { await tx(async c => { await seedExtras(c); await c.query("INSERT INTO settings VALUES ('extras_seeded','1') ON CONFLICT DO NOTHING"); }); console.log('Returns / damaged demo data loaded'); }
   else if (process.env.SUPERADMIN_PASSWORD) await q("UPDATE users SET pass_hash=$1 WHERE username='pokitbio'", [hash(process.env.SUPERADMIN_PASSWORD)]);
   console.log('Database ready');
 }
@@ -256,7 +260,7 @@ async function migrate() {
 // ---------- app ----------
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '3mb' }));
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: '5m' }));
 app.get('/healthz', (req, res) => res.send('ok'));
 
@@ -660,7 +664,7 @@ function isDue(c, day) {
 }
 const monthRange = m => { const from = m + '-01'; return [from, addDays(addDays(from, 32).slice(0, 8) + '01', -1)]; };
 async function custBalances(c = pool) {
-  return Object.fromEntries((await c.query(`SELECT c.id, c.opening + coalesce((SELECT sum(amount) FROM deliveries WHERE customer_id=c.id),0) - coalesce((SELECT sum(amount) FROM cust_payments WHERE customer_id=c.id),0) b FROM customers c`)).rows.map(r => [r.id, num(r.b)]));
+  return Object.fromEntries((await c.query(`SELECT c.id, c.opening + coalesce((SELECT sum(amount) FROM deliveries WHERE customer_id=c.id),0) - coalesce((SELECT sum(amount) FROM cust_payments WHERE customer_id=c.id),0) - coalesce((SELECT sum(amount) FROM returns WHERE party_type='cust' AND party_id=c.id),0) b FROM customers c`)).rows.map(r => [r.id, num(r.b)]));
 }
 async function custOf(req, id) {
   const c = (await q('SELECT * FROM customers WHERE id=$1', [id]))[0]; if (!c) throw new Bad('Customer not found', 404);
@@ -700,9 +704,9 @@ app.post('/api/customers', need('home', 'route'), wrap(async req => {
 app.get('/api/customers/:id', need('home', 'route'), wrap(async req => {
   const c = await custOf(req, +req.params.id);
   const month = req.query.month || today().slice(0, 7), [from, to] = monthRange(month);
-  const prev = (await q(`SELECT $2::int + coalesce((SELECT sum(amount) FROM deliveries WHERE customer_id=$1 AND day<$3),0) - coalesce((SELECT sum(amount) FROM cust_payments WHERE customer_id=$1 AND day<$3),0) v`, [c.id, c.opening, from]))[0].v;
+  const prev = (await q(`SELECT $2::int + coalesce((SELECT sum(amount) FROM deliveries WHERE customer_id=$1 AND day<$3),0) - coalesce((SELECT sum(amount) FROM cust_payments WHERE customer_id=$1 AND day<$3),0) - coalesce((SELECT sum(amount) FROM returns WHERE party_type='cust' AND party_id=$1 AND day<$3),0) v`, [c.id, c.opening, from]))[0].v;
   const dels = await q('SELECT d.*, p.name product, p.returnable FROM deliveries d JOIN products p ON p.id=d.product_id WHERE customer_id=$1 AND day BETWEEN $2 AND $3 ORDER BY day, id', [c.id, from, to]);
-  const pays = await q('SELECT * FROM cust_payments WHERE customer_id=$1 AND day BETWEEN $2 AND $3 ORDER BY day, id', [c.id, from, to]);
+  const pays = await q("SELECT id, customer_id, day, amount, method, note, user_name, created_at FROM cust_payments WHERE customer_id=$1 AND day BETWEEN $2 AND $3 UNION ALL SELECT id, party_id, day, amount, 'Sale return', qty || ' returned · ' || coalesce(reason,''), user_name, created_at FROM returns WHERE party_type='cust' AND party_id=$1 AND day BETWEEN $2 AND $3 ORDER BY day, created_at", [c.id, from, to]);
   const rider = c.rider_id ? (await q('SELECT name FROM users WHERE id=$1', [c.rider_id]))[0]?.name : null;
   const product = (await q('SELECT name, returnable FROM products WHERE id=$1', [c.product_id]))[0];
   const bill = dels.reduce((s, d) => s + d.amount, 0), paid = pays.reduce((s, x) => s + x.amount, 0);
@@ -753,6 +757,22 @@ app.post('/api/cust-payments', need('home', 'route', 'accounts'), wrap(async req
   await q('INSERT INTO cust_payments (customer_id,day,amount,method,note,user_name) VALUES ($1,$2,$3,$4,$5,$6)', [c.id, b.day || today(), int(b.amount), b.method || 'Cash', b.note || null, req.user.name]);
 }));
 
+async function seedExtras(c) {
+  const R = rng(11), ri = (a, b) => a + Math.floor(R() * (b - a + 1)), T = today();
+  // a few damaged / leaking cans and sale returns over the last 30 days
+  for (let k = 0; k < 6; k++) await c.query("INSERT INTO stock_moves (day,item_type,item_id,qty,reason,ref,user_name) VALUES ($1,'product',1,$2,'Damaged / leaking','ADJ','store')", [addDays(T, -ri(0, 28)), -ri(1, 3)]);
+  const d = (await c.query('SELECT id FROM distributors ORDER BY id LIMIT 4')).rows, cu = (await c.query('SELECT id, rate, product_id FROM customers ORDER BY id LIMIT 6')).rows;
+  for (const [i, x] of d.entries()) { const qty = ri(3, 10), day = addDays(T, -ri(1, 25)), dmg = i % 2 === 0, rate = 130;
+    const r = (await c.query("INSERT INTO returns (day,party_type,party_id,product_id,qty,rate,amount,reason,restock,user_name) VALUES ($1,'dist',$2,1,$3,$4,$5,$6,$7,'store') RETURNING id", [day, x.id, qty, rate, qty * rate, dmg ? 'Damaged / leaking' : 'Extra stock returned', !dmg])).rows[0];
+    if (!dmg) await c.query("INSERT INTO stock_moves (day,item_type,item_id,qty,reason,ref,user_name) VALUES ($1,'product',1,$2,'Sale return',$3,'store')", [day, qty, 'RT-' + r.id]);
+    await c.query("INSERT INTO ledger (distributor_id,day,kind,ref,credit,note,user_name) VALUES ($1,$2,'return',$3,$4,$5,'store')", [x.id, day, 'RT-' + r.id, qty * rate, 'Sale return: ' + qty + ' × Dispenser Can 19 L']); }
+  for (const x of cu.slice(0, 2)) { const day = addDays(T, -ri(1, 20));
+    const r = (await c.query("INSERT INTO returns (day,party_type,party_id,product_id,qty,rate,amount,reason,restock,user_name) VALUES ($1,'cust',$2,$3,1,$4,$4,'Leaking can',false,'Kashif (Rider)') RETURNING id", [day, x.id, x.product_id, x.rate])).rows[0]; }
+  // four home customers who have not paid for over a month (to show overdue / ageing)
+  await c.query("DELETE FROM cust_payments WHERE customer_id IN (SELECT id FROM customers WHERE schedule <> 'weekly' ORDER BY id LIMIT 4 OFFSET 6) AND day > current_date - 40");
+  // three home customers joined this month
+  await c.query("UPDATE customers SET created_at = date_trunc('month', now()) + (id % 5) * interval '1 day' WHERE id IN (SELECT id FROM customers ORDER BY id DESC LIMIT 3)");
+}
 async function seedHome(c) {
   const R = rng(7), ri = (a, b) => a + Math.floor(R() * (b - a + 1)), pick = a => a[Math.floor(R() * a.length)];
   const T = today(), start = addDays(T, -29);
@@ -798,6 +818,307 @@ async function seedHome(c) {
   }
 }
 
+// ---------- sale returns ----------
+app.post('/api/returns', need('orders', 'home', 'accounts', 'dispatch'), wrap(async req => {
+  const b = req.body, qty = int(b.qty), pid = +b.product_id;
+  if (!['dist', 'cust'].includes(b.party_type) || !b.party_id || !pid || qty <= 0) throw new Bad('Choose party, product and quantity');
+  const damaged = /damag|leak|broken/i.test(b.reason || '');
+  return tx(async c => {
+    const p = (await c.query('SELECT * FROM products WHERE id=$1', [pid])).rows[0]; if (!p) throw new Bad('Unknown product');
+    let rate = int(b.rate);
+    if (!rate) rate = b.party_type === 'dist' ? await priceFor(c, +b.party_id, pid) : ((await c.query('SELECT rate, product_id FROM customers WHERE id=$1', [b.party_id])).rows[0]?.product_id === pid ? (await c.query('SELECT rate FROM customers WHERE id=$1', [b.party_id])).rows[0].rate : (p.home_price || p.price));
+    const r = (await c.query('INSERT INTO returns (day,party_type,party_id,product_id,qty,rate,amount,reason,restock,user_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id',
+      [b.day || today(), b.party_type, +b.party_id, pid, qty, rate, rate * qty, b.reason || 'Returned', !damaged, req.user.name])).rows[0];
+    if (!damaged) await c.query("INSERT INTO stock_moves (day,item_type,item_id,qty,reason,ref,user_name) VALUES ($1,'product',$2,$3,'Sale return',$4,$5)", [b.day || today(), pid, qty, 'RT-' + r.id, req.user.name]);
+    if (b.party_type === 'dist') await c.query("INSERT INTO ledger (distributor_id,day,kind,ref,credit,note,user_name) VALUES ($1,$2,'return',$3,$4,$5,$6)", [+b.party_id, b.day || today(), 'RT-' + r.id, rate * qty, 'Sale return: ' + qty + ' × ' + p.name, req.user.name]);
+    return { ok: true, id: r.id, amount: rate * qty };
+  });
+}));
+
+// ---------- 24 live stats ----------
+app.get('/api/stats', need('reports', 'accounts', 'orders.view', 'home'), wrap(async () => {
+  const T = today(), Y = addDays(T, -1), M0 = T.slice(0, 8) + '01', f14 = addDays(T, -13), base = addDays(T, -29) < M0 ? addDays(T, -29) : M0;
+  const days = (from, to) => { const a = []; for (let d = from; d <= to; d = addDays(d, 1)) a.push(d); return a; };
+  const d14 = days(f14, T), dm = days(M0, T), d7 = days(addDays(T, -6), T), d30 = days(addDays(T, -29), T);
+  const [sales, pays, cogs, exp, custs, served, hours, riders, prods, mats, matUse, dmg, newC, newD, dists, emptT, topP] = await Promise.all([
+    q(`SELECT day, sum(v) v, sum(n)::int n FROM (SELECT day, debit v, 1 n FROM ledger WHERE kind='sale' AND day>=$1 UNION ALL SELECT day, amount, 1 FROM deliveries WHERE qty>0 AND day>=$1) x GROUP BY day`, [base]),
+    q(`SELECT day, method, user_name, sum(v) v FROM (SELECT day, credit v, method, user_name FROM ledger WHERE kind='payment' AND day>=$1 UNION ALL SELECT day, amount, method, user_name FROM cust_payments WHERE day>=$1) x GROUP BY day, method, user_name`, [base]),
+    q(`SELECT day, sum(v) v FROM (SELECT o.dispatched_on AS day, oi.qty*p.cost v FROM order_items oi JOIN orders o ON o.id=oi.order_id JOIN products p ON p.id=oi.product_id WHERE o.dispatched_on>=$1
+       UNION ALL SELECT d.day, d.qty*p.cost FROM deliveries d JOIN products p ON p.id=d.product_id WHERE d.day>=$1) x GROUP BY day`, [base]),
+    q('SELECT day, sum(amount) v FROM expenses WHERE day>=$1 GROUP BY day', [base]),
+    q('SELECT * FROM customers'),
+    q('SELECT day, count(DISTINCT customer_id)::int n, sum(qty)::int q, sum(empties)::int e FROM deliveries WHERE day>=$1 GROUP BY day', [f14]),
+    q("SELECT extract(hour from created_at AT TIME ZONE 'Asia/Karachi')::int h, sum(qty)::int q, sum(empties)::int e FROM deliveries WHERE day=$1 GROUP BY h", [T]),
+    q("SELECT p.user_name, sum(p.amount) v FROM cust_payments p JOIN users u ON u.name=p.user_name AND u.role='rider' WHERE p.day=$1 GROUP BY p.user_name ORDER BY v DESC", [T]),
+    q('SELECT * FROM products WHERE active ORDER BY sort'), q('SELECT * FROM materials WHERE active'),
+    q("SELECT item_id, -sum(qty)/7 u FROM stock_moves WHERE item_type='material' AND reason='Used in production' AND day>=$1 GROUP BY item_id", [addDays(T, -6)]),
+    q(`SELECT coalesce(sum(n),0)::int n FROM (SELECT -s.qty n FROM stock_moves s JOIN products p ON p.id=s.item_id WHERE s.item_type='product' AND p.returnable AND s.reason ILIKE 'damag%' AND s.day>=$1
+       UNION ALL SELECT r.qty FROM returns r JOIN products p ON p.id=r.product_id WHERE p.returnable AND NOT r.restock AND r.day>=$1) x`, [M0]),
+    q("SELECT count(*)::int n FROM customers WHERE created_at >= $1::date", [M0]), q("SELECT count(*)::int n FROM distributors WHERE created_at >= $1::date", [M0]),
+    q('SELECT count(*)::int n FROM distributors WHERE active'),
+    q('SELECT coalesce(sum(returned),0)::int n FROM empties WHERE day=$1', [T]),
+    q(`SELECT party, sum(v) v FROM (SELECT d.name party, l.debit v FROM ledger l JOIN distributors d ON d.id=l.distributor_id WHERE l.kind='sale' AND l.day>=$1
+       UNION ALL SELECT c.name, x.amount FROM deliveries x JOIN customers c ON c.id=x.customer_id WHERE x.day>=$1) z GROUP BY party ORDER BY v DESC LIMIT 1`, [M0]),
+  ]);
+  const at = (arr, d, k = 'v') => num(arr.find(x => x.day === d)?.[k]);
+  const payDay = d => pays.filter(p => p.day === d).reduce((s, p) => s + num(p.v), 0);
+  const ps = await productStock(), ms = await materialStock(), cb = await custBalances(), lb = await balances();
+  const sT = at(sales, T), sY = at(sales, Y), nT = at(sales, T, 'n');
+  const sM = dm.reduce((s, d) => s + at(sales, d), 0), cM = dm.reduce((s, d) => s + at(cogs, d), 0), eM = dm.reduce((s, d) => s + at(exp, d), 0);
+  const cashT = payDay(T), onlineT = pays.filter(p => p.day === T && p.method !== 'Cash').reduce((s, p) => s + num(p.v), 0);
+  const pendP = [...Object.values(cb), ...Object.values(lb)].filter(v => v > 0);
+  const lastPay = Object.fromEntries((await q(`SELECT k, max(day) d FROM (SELECT 'C'||customer_id k, day FROM cust_payments UNION ALL SELECT 'D'||distributor_id, day FROM ledger WHERE kind='payment') x GROUP BY k`)).map(r => [r.k, r.d]));
+  const cut = addDays(T, -30);
+  const overdue = Object.entries(cb).filter(([id, v]) => v > 0 && (!lastPay['C' + id] || lastPay['C' + id] < cut)).length + Object.entries(lb).filter(([id, v]) => v > 0 && (!lastPay['D' + id] || lastPay['D' + id] < cut)).length;
+  const act = custs.filter(c => c.active), due = act.filter(c => isDue(c, T) || served.length && false);
+  const doneT = (await q('SELECT DISTINCT customer_id FROM deliveries WHERE day=$1', [T])).map(r => r.customer_id);
+  const dueAll = act.filter(c => isDue(c, T) || doneT.includes(c.id));
+  const q7 = d7.reduce((s, d) => s + at(served, d, 'q'), 0);
+  const big = prods.filter(p => +p.litres >= 19), cart = prods.filter(p => /carton/i.test(p.unit));
+  const s19 = big.reduce((s, p) => s + (ps[p.id] || 0), 0), sCart = cart.reduce((s, p) => s + (ps[p.id] || 0), 0);
+  const heldHome = num((await q('SELECT coalesce(sum(d.qty)-sum(d.empties),0) v FROM deliveries d JOIN products p ON p.id=d.product_id WHERE p.returnable'))[0].v);
+  const heldDist = num((await q('SELECT coalesce(sum(given-returned),0) v FROM empties'))[0].v);
+  const capMats = mats.filter(m => /19 L/i.test(m.name));
+  const capMin = capMats.length ? Math.min(...capMats.map(m => ms[m.id] || 0)) : 0, capUse = capMats.length ? Math.max(...capMats.map(m => num(matUse.find(u => u.item_id === m.id)?.u))) : 0;
+  const capRe = capMats.length ? Math.max(...capMats.map(m => m.reorder)) : 1;
+  const hrs = []; for (let h = 7; h <= 19; h++) hrs.push(h);
+  const hq = k => hrs.map(h => num(hours.find(x => x.h === h)?.[k]));
+  const prof = d => at(sales, d) - at(cogs, d) - at(exp, d);
+  const cap19 = int((await q("SELECT value FROM settings WHERE key='storage_19l'"))[0]?.value) || 1500;
+  const prod7 = await q("SELECT b.day, sum(b.qty) v FROM batches b JOIN products p ON p.id=b.product_id WHERE p.unit ILIKE 'carton%' AND b.day>=$1 GROUP BY b.day", [addDays(T, -6)]);
+  const t = (label, value, o = {}) => ({ label, value, ...o });
+  const out = { today: T, groups: [
+    { name: 'Sales & cash', color: '#7c3aed', tiles: [
+      t("Today's sales", sT, { rs: 1, viz: 'spark', series: d7.map(d => at(sales, d)), note: sY ? `${sT >= sY ? '+' : ''}${Math.round((sT - sY) / sY * 100)}% vs yesterday` : 'first day', link: 'reports/sales' }),
+      t('This month', sM, { rs: 1, viz: 'bars', series: dm.map(d => at(sales, d)), note: 'day by day', link: 'reports/sales' }),
+      t('Cash collected today', cashT, { rs: 1, viz: 'ring', frac: sT ? cashT / sT : 0, note: "of today's sales", link: 'reports/recovery' }),
+      t('Pending (credit)', pendP.reduce((s, v) => s + v, 0), { rs: 1, viz: 'note', note: `from ${pendP.length} customers & distributors`, bad: 1, link: 'reports/ageing' }),
+      t('Online payments', onlineT, { rs: 1, viz: 'ring', frac: cashT ? onlineT / cashT : 0, note: 'JazzCash, Easypaisa, bank — of today’s receipts', link: 'reports/recovery' }),
+      t('Avg bill value', nT ? Math.round(sT / nT) : 0, { rs: 1, viz: 'spark', series: d7.map(d => at(sales, d, 'n') ? at(sales, d) / at(sales, d, 'n') : 0), note: `per bill · ${nT} bills today`, link: 'reports/sales' }),
+    ] },
+    { name: 'Deliveries', color: '#0d9488', tiles: [
+      t('Bottles delivered today', at(served, T, 'q'), { viz: 'bars', series: hq('q'), note: 'home deliveries, hour by hour', link: 'reports/riders' }),
+      t('Pending deliveries', Math.max(0, dueAll.length - doneT.length), { viz: 'prog', frac: dueAll.length ? doneT.length / dueAll.length : 0, note: "of today's route done", link: 'home' }),
+      t('Customers overdue', overdue, { viz: 'note', note: `no payment in 30 days · out of ${act.length + dists[0].n} active`, bad: overdue > 0, link: 'reports/ageing' }),
+      t('Avg bottles / customer', act.length ? +(q7 / act.length).toFixed(1) : 0, { dec: 1, viz: 'spark', series: d14.map(d => at(served, d, 'q')), note: 'per week (home)', link: 'reports/performance' }),
+      t('Active customers', act.length + dists[0].n, { viz: 'spark', series: d14.map(d => at(served, d, 'n')), note: `${act.length} home · ${dists[0].n} distributors`, link: 'reports/parties' }),
+      t('New this month', newC[0].n + newD[0].n, { viz: 'note', note: 'since ' + dt(M0), good: 1, link: 'reports/parties' }),
+    ] },
+    { name: 'Stock & cans', color: '#d97706', tiles: [
+      t('19 L cans filled in stock', s19, { viz: 'prog', frac: s19 / cap19, note: `of ${nf(cap19)} storage`, link: 'reports/stock' }),
+      t('Empties returned today', at(served, T, 'e') + emptT[0].n, { viz: 'bars', series: hq('e'), note: 'home + distributors', link: 'reports/riders' }),
+      t('Cans with customers', heldHome + heldDist, { viz: 'ring', frac: (heldHome + heldDist) / Math.max(1, heldHome + heldDist + s19), note: `of all 19 L cans · ${nf(heldDist)} with distributors`, link: 'reports/parties' }),
+      t('Bottle cartons in stock', sCart, { viz: 'spark', series: d7.map(d => num(prod7.find(x => x.day === d)?.v)), note: '500 ml + 1.5 L · made per day', link: 'reports/stock' }),
+      t('Caps & seals left', Math.round(capMin), { viz: 'prog', frac: Math.min(1, capMin / (capRe * 4)), note: capUse ? `≈ ${Math.floor(capMin / capUse)} days left` : 'per 19 L can', bad: capMin <= capRe, link: 'reports/stock' }),
+      t('Damaged cans', dmg[0].n, { viz: 'note', note: 'this month (leaking / broken)', bad: dmg[0].n > 0, link: 'reports/returns' }),
+    ] },
+    { name: 'Team & profit', color: '#16a34a', tiles: [
+      t('Cash with riders', riders.reduce((s, r) => s + num(r.v), 0), { rs: 1, viz: 'hbar', items: riders.map(r => [r.user_name.replace(/ \(Rider\)/, ''), num(r.v)]), note: 'collected today', link: 'reports/riders' }),
+      t('Top customer', num(topP[0]?.v), { rs: 1, viz: 'note', note: (topP[0]?.party || '—') + ' · this month', link: 'reports/performance' }),
+      t("Today's expenses", at(exp, T), { rs: 1, viz: 'spark', series: d7.map(d => at(exp, d)), note: 'last 7 days', link: 'reports/expenses' }),
+      t("Today's profit", prof(T), { rs: 1, viz: 'spark', series: d7.map(prof), note: 'sales − cost of goods − expenses', bad: prof(T) < 0, link: 'reports/summary' }),
+      t('Rider stops done', doneT.length, { viz: 'prog', frac: dueAll.length ? doneT.length / dueAll.length : 0, note: `of ${dueAll.length} stops today`, link: 'reports/riders' }),
+      t('Profit — last 30 days', d30.reduce((s2, d) => s2 + prof(d), 0), { rs: 1, viz: 'bars', series: d30.map(prof), note: 'estimated: sales − cost − expenses, day by day', bad: d30.reduce((s2, d) => s2 + prof(d), 0) < 0, link: 'reports/pl' }),
+    ] },
+  ] };
+  // ---- details shown when a stat is tapped ----
+  const H = hrs.map(h => (h > 12 ? h - 12 : h) + (h >= 12 ? ' pm' : ' am'));
+  const byMethodT = Object.entries(pays.filter(p => p.day === T).reduce((o, p) => (o[p.method || 'Cash'] = (o[p.method || 'Cash'] || 0) + num(p.v), o), {}));
+  const names = { ...Object.fromEntries(custs.map(c => ['C' + c.id, c])), ...Object.fromEntries((await q('SELECT * FROM distributors')).map(d => ['D' + d.id, { ...d, dist: 1 }])) };
+  const bals = [...Object.entries(cb).map(([id, v]) => ['C' + id, v]), ...Object.entries(lb).map(([id, v]) => ['D' + id, v])].filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);
+  const who = k => names[k] ? `${names[k].name} · ${names[k].area || ''}${names[k].dist ? ' (distributor)' : ''}` : k;
+  const pend = dueAll.filter(c => !doneT.includes(c.id));
+  const over = bals.filter(([k]) => !lastPay[k] || lastPay[k] < cut);
+  const newList = (await q("SELECT name, area, created_at::date AS d FROM customers WHERE created_at >= $1::date UNION ALL SELECT name, area, created_at::date FROM distributors WHERE created_at >= $1::date ORDER BY d DESC", [M0]));
+  const dmgList = await q(`SELECT s.day, -s.qty q, s.reason, 'Plant / store' who FROM stock_moves s JOIN products p ON p.id=s.item_id WHERE s.item_type='product' AND p.returnable AND s.reason ILIKE 'damag%' AND s.day>=$1
+    UNION ALL SELECT r.day, r.qty, r.reason, coalesce(d.name, c.name) FROM returns r JOIN products p ON p.id=r.product_id LEFT JOIN distributors d ON r.party_type='dist' AND d.id=r.party_id LEFT JOIN customers c ON r.party_type='cust' AND c.id=r.party_id WHERE p.returnable AND NOT r.restock AND r.day>=$1 ORDER BY day DESC`, [M0]);
+  const topList = await q(`SELECT party, sum(v) v FROM (SELECT d.name party, l.debit v FROM ledger l JOIN distributors d ON d.id=l.distributor_id WHERE l.kind='sale' AND l.day>=$1
+    UNION ALL SELECT c.name, x.amount FROM deliveries x JOIN customers c ON c.id=x.customer_id WHERE x.day>=$1) z GROUP BY party ORDER BY v DESC LIMIT 10`, [M0]);
+  const expT = await q('SELECT category, note, amount FROM expenses WHERE day=$1 ORDER BY amount DESC', [T]);
+  const todayOut = await q(`SELECT 'Produced today' l, coalesce(sum(qty),0) v FROM batches b JOIN products p ON p.id=b.product_id WHERE p.litres>=19 AND b.day=$1
+    UNION ALL SELECT 'Sent to distributors today', coalesce(sum(oi.qty),0) FROM order_items oi JOIN orders o ON o.id=oi.order_id JOIN products p ON p.id=oi.product_id WHERE p.litres>=19 AND o.dispatched_on=$1
+    UNION ALL SELECT 'Home delivered today', coalesce(sum(d.qty),0) FROM deliveries d JOIN products p ON p.id=d.product_id WHERE p.litres>=19 AND d.day=$1`, [T]);
+  const riderStops = (await q("SELECT id, name FROM users WHERE role='rider' AND active")).map(r => [r.name.replace(/ \(Rider\)/, ''), `${dueAll.filter(c => c.rider_id === r.id && doneT.includes(c.id)).length} of ${dueAll.filter(c => c.rider_id === r.id).length} done`]);
+  const det = [
+    { labels: d7.map(dt) }, { labels: dm.map(dt) },
+    { parts: [["Today's sales", rs0(sT)], ['Collected today', rs0(cashT)], ...byMethodT.map(([k, v]) => ['· ' + k, rs0(v)])] },
+    { list: bals.slice(0, 12).map(([k, v]) => [who(k), rs0(v)]), listTitle: 'Highest balances' },
+    { parts: [['Total received today', rs0(cashT)], ...byMethodT.map(([k, v]) => [k, rs0(v)])] },
+    { labels: d7.map(dt), parts: [['Bills today', nT], ["Today's sales", rs0(sT)]] },
+    { labels: H }, { list: pend.map(c => [c.name + ' · ' + (c.area || ''), (c.qty || 1) + ' bottle(s)']), listTitle: 'Still to deliver today' },
+    { list: over.map(([k, v]) => [who(k), rs0(v) + ' · last paid ' + (lastPay[k] ? dt(lastPay[k]) : 'never')]), listTitle: 'No payment in 30 days' },
+    { labels: d14.map(dt), parts: [['Bottles in last 7 days', q7], ['Active home customers', act.length]] },
+    { labels: d14.map(dt), parts: [['Home customers', act.length], ['Distributors', dists[0].n]] },
+    { list: newList.map(r => [r.name + ' · ' + (r.area || ''), 'joined ' + dt(r.d)]), listTitle: 'New this month' },
+    { parts: [['Filled 19 L in stock', s19], ['Storage capacity', cap19], ...todayOut.map(r => [r.l, num(r.v)])] },
+    { labels: H, parts: [['From home customers', at(served, T, 'e')], ['From distributors', emptT[0].n]] },
+    { parts: [['With home customers', heldHome], ['With distributors', heldDist], ['Filled, in the plant', s19]] },
+    { labels: d7.map(dt), parts: cart.map(p => [p.name + ' (' + p.unit + ')', ps[p.id] || 0]) },
+    { parts: capMats.map(m => [m.name, `${nf(ms[m.id] || 0)} left · reorder at ${nf(m.reorder)}`]) },
+    { list: dmgList.map(r => [dt(r.day) + ' · ' + r.who, r.q + ' · ' + r.reason]), listTitle: 'Damaged this month' },
+    { listTitle: 'Collected today' }, { list: topList.map(r => [r.party, rs0(r.v)]), listTitle: 'Top 10 customers this month' },
+    { labels: d7.map(dt), list: expT.map(e => [e.category + (e.note ? ' · ' + e.note : ''), rs0(e.amount)]), listTitle: "Today's expenses" },
+    { labels: d7.map(dt), parts: [['Sales', rs0(sT)], ['Cost of goods (est.)', rs0(at(cogs, T))], ['Expenses', rs0(at(exp, T))], ['Profit', rs0(prof(T))]] },
+    { parts: riderStops }, { labels: d30.map(dt), parts: [['Sales (30 days)', rs0(d30.reduce((s2, d) => s2 + at(sales, d), 0))], ['Cost of goods', rs0(d30.reduce((s2, d) => s2 + at(cogs, d), 0))], ['Expenses', rs0(d30.reduce((s2, d) => s2 + at(exp, d), 0))]] },
+  ];
+  let n = 0; out.groups.forEach(g => g.tiles.forEach(t2 => Object.assign(t2, det[n++] || {})));
+  return out;
+}));
+
+// ---------- reports centre (Tarsil-style) ----------
+const C = (k, l, t = 's', sum = false) => ({ k, l, t, sum });
+const REPORTS = {
+  summary: async (f, x) => {
+    const one = async (sql, p = [f, x]) => num((await q(sql, p))[0]?.v);
+    const rows = [];
+    const add = (section, head, qty, amount) => rows.push({ section, head, qty, amount });
+    add('Production', 'Bottles / cans produced', await one('SELECT coalesce(sum(qty),0) v FROM batches WHERE day BETWEEN $1 AND $2'), null);
+    add('Production', 'Water packed (litres)', await one('SELECT coalesce(sum(b.qty*p.litres),0) v FROM batches b JOIN products p ON p.id=b.product_id WHERE b.day BETWEEN $1 AND $2'), null);
+    add('Sales', 'Distributor sales', await one("SELECT coalesce(sum(oi.qty),0) v FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE o.dispatched_on BETWEEN $1 AND $2"), await one("SELECT coalesce(sum(debit),0) v FROM ledger WHERE kind='sale' AND day BETWEEN $1 AND $2"));
+    add('Sales', 'Home delivery sales', await one('SELECT coalesce(sum(qty),0) v FROM deliveries WHERE day BETWEEN $1 AND $2'), await one('SELECT coalesce(sum(amount),0) v FROM deliveries WHERE day BETWEEN $1 AND $2'));
+    add('Sales', 'Sale returns', await one('SELECT coalesce(sum(qty),0) v FROM returns WHERE day BETWEEN $1 AND $2'), -(await one('SELECT coalesce(sum(amount),0) v FROM returns WHERE day BETWEEN $1 AND $2')));
+    add('Orders', 'Orders received', await one('SELECT count(*) v FROM orders WHERE day BETWEEN $1 AND $2'), await one('SELECT coalesce(sum(total),0) v FROM orders WHERE day BETWEEN $1 AND $2'));
+    add('Orders', 'Orders still pending / approved', await one("SELECT count(*) v FROM orders WHERE status IN ('pending','approved')", []), await one("SELECT coalesce(sum(total),0) v FROM orders WHERE status IN ('pending','approved')", []));
+    add('Recovery', 'Received from distributors', null, await one("SELECT coalesce(sum(credit),0) v FROM ledger WHERE kind='payment' AND day BETWEEN $1 AND $2"));
+    add('Recovery', 'Received from home customers', null, await one('SELECT coalesce(sum(amount),0) v FROM cust_payments WHERE day BETWEEN $1 AND $2'));
+    add('Purchases', 'Raw material purchased', null, await one('SELECT coalesce(sum(amount),0) v FROM purchases WHERE day BETWEEN $1 AND $2'));
+    add('Purchases', 'Paid to suppliers', null, await one('SELECT coalesce(sum(amount),0) v FROM supplier_payments WHERE day BETWEEN $1 AND $2'));
+    add('Expenses', 'Expenses', await one('SELECT count(*) v FROM expenses WHERE day BETWEEN $1 AND $2'), await one('SELECT coalesce(sum(amount),0) v FROM expenses WHERE day BETWEEN $1 AND $2'));
+    const recv = rows.filter(r => r.section === 'Recovery').reduce((s, r) => s + r.amount, 0), out = rows.find(r => r.head === 'Paid to suppliers').amount + rows.find(r => r.head === 'Expenses').amount;
+    add('Cash', 'Net cash (received − paid out)', null, recv - out);
+    return { cols: [C('section', 'Section'), C('head', 'Head'), C('qty', 'Qty / count', 'n'), C('amount', 'Amount', 'rs')], rows, nogroup: 1 };
+  },
+  sales: async (f, x) => ({
+    cols: [C('day', 'Date', 'd'), C('bill', 'Bill no'), C('party', 'Customer'), C('zone', 'Zone'), C('category', 'Category'), C('item', 'Item'), C('qty', 'Qty', 'n', 1), C('rate', 'Rate', 'rs'), C('amount', 'Amount', 'rs', 1), C('user', 'User')],
+    rows: await q(`SELECT o.dispatched_on AS day, 'SO-'||lpad(o.id::text,4,'0') bill, d.name party, d.area zone, 'Distributor' category, p.name item, oi.qty, oi.price rate, oi.qty*oi.price amount, coalesce(o.created_by,'') "user"
+      FROM order_items oi JOIN orders o ON o.id=oi.order_id JOIN distributors d ON d.id=o.distributor_id JOIN products p ON p.id=oi.product_id WHERE o.dispatched_on BETWEEN $1 AND $2
+      UNION ALL SELECT x.day, 'HD-'||lpad(x.id::text,4,'0'), c.name, c.area, 'Home delivery', p.name, x.qty, x.rate, x.amount, coalesce(x.rider_name,'') FROM deliveries x JOIN customers c ON c.id=x.customer_id JOIN products p ON p.id=x.product_id WHERE x.qty>0 AND x.day BETWEEN $1 AND $2`, [f, x]) }),
+  recovery: async (f, x) => ({
+    cols: [C('day', 'Date', 'd'), C('bill', 'Receipt'), C('party', 'Customer'), C('zone', 'Zone'), C('category', 'Category'), C('item', 'Method'), C('note', 'Note'), C('amount', 'Amount', 'rs', 1), C('user', 'Received by')],
+    rows: await q(`SELECT l.day, 'RV-'||lpad(l.id::text,5,'0') bill, d.name party, d.area zone, 'Distributor' category, coalesce(l.method,'Cash') item, coalesce(l.note,'') note, l.credit amount, coalesce(l.user_name,'') "user" FROM ledger l JOIN distributors d ON d.id=l.distributor_id WHERE l.kind='payment' AND l.day BETWEEN $1 AND $2
+      UNION ALL SELECT p.day, 'RH-'||lpad(p.id::text,5,'0'), c.name, c.area, 'Home delivery', coalesce(p.method,'Cash'), coalesce(p.note,''), p.amount, coalesce(p.user_name,'') FROM cust_payments p JOIN customers c ON c.id=p.customer_id WHERE p.day BETWEEN $1 AND $2`, [f, x]),
+    groupLabels: { item: 'Method wise' } }),
+  returns: async (f, x) => ({
+    cols: [C('day', 'Date', 'd'), C('bill', 'Return no'), C('party', 'Customer'), C('zone', 'Zone'), C('category', 'Category'), C('item', 'Item'), C('qty', 'Qty', 'n', 1), C('amount', 'Amount', 'rs', 1), C('note', 'Reason'), C('user', 'User')],
+    rows: await q(`SELECT r.day, 'RT-'||lpad(r.id::text,4,'0') bill, coalesce(d.name,c.name) party, coalesce(d.area,c.area) zone, CASE r.party_type WHEN 'dist' THEN 'Distributor' ELSE 'Home delivery' END category, p.name item, r.qty, r.amount, r.reason || CASE WHEN r.restock THEN '' ELSE ' (not restocked)' END note, coalesce(r.user_name,'') "user"
+      FROM returns r JOIN products p ON p.id=r.product_id LEFT JOIN distributors d ON r.party_type='dist' AND d.id=r.party_id LEFT JOIN customers c ON r.party_type='cust' AND c.id=r.party_id WHERE r.day BETWEEN $1 AND $2`, [f, x]) }),
+  orders: async (f, x) => {
+    const rows = await q(`SELECT o.day, 'SO-'||lpad(o.id::text,4,'0') bill, d.name party, d.area zone, 'Distributor' category, string_agg(oi.qty||' × '||p.name, ', ') item, sum(oi.qty)::int qty, o.total amount, o.status note, coalesce(o.created_by,'') "user", coalesce(o.vehicle,'') vehicle
+      FROM orders o JOIN distributors d ON d.id=o.distributor_id JOIN order_items oi ON oi.order_id=o.id JOIN products p ON p.id=oi.product_id WHERE o.day BETWEEN $1 AND $2 GROUP BY o.id, d.id`, [f, x]);
+    return { cols: [C('day', 'Date', 'd'), C('bill', 'Order no'), C('party', 'Distributor'), C('zone', 'Zone'), C('item', 'Items'), C('qty', 'Qty', 'n', 1), C('amount', 'Amount', 'rs', 1), C('note', 'Status'), C('vehicle', 'Vehicle'), C('user', 'Order by')], rows, groupLabels: { item: 'Status wise' }, itemKey: 'note' };
+  },
+  purchases: async (f, x) => ({
+    cols: [C('day', 'Date', 'd'), C('bill', 'Ref'), C('party', 'Supplier'), C('item', 'Material'), C('qty', 'Qty', 'n', 1), C('rate', 'Rate', 'rs'), C('amount', 'Amount', 'rs', 1)],
+    rows: await q(`SELECT p.day, 'PO-'||lpad(p.id::text,4,'0') bill, s.name party, m.name item, '' zone, 'Raw material' category, '' "user", p.qty, p.rate, p.amount FROM purchases p JOIN suppliers s ON s.id=p.supplier_id JOIN materials m ON m.id=p.material_id WHERE p.day BETWEEN $1 AND $2`, [f, x]),
+    groupLabels: { party: 'Supplier wise' } }),
+  ledger: async (f, x, o) => {
+    const key = String(o.party || ''); if (!/^[DC]\d+$/.test(key)) return { needParty: 1, cols: [], rows: [] };
+    const id = +key.slice(1); let rows = [], opening = 0, name = '';
+    if (key[0] === 'D') {
+      name = (await q('SELECT name FROM distributors WHERE id=$1', [id]))[0]?.name;
+      opening = num((await q('SELECT coalesce(sum(debit-credit),0) v FROM ledger WHERE distributor_id=$1 AND day<$2', [id, f]))[0].v);
+      rows = await q("SELECT day, coalesce(ref,'') bill, CASE kind WHEN 'sale' THEN 'Goods sold' WHEN 'payment' THEN 'Payment · '||coalesce(method,'') WHEN 'return' THEN coalesce(note,'Sale return') ELSE coalesce(note,kind) END note, debit, credit FROM ledger WHERE distributor_id=$1 AND day BETWEEN $2 AND $3 ORDER BY day, id", [id, f, x]);
+    } else {
+      const c = (await q('SELECT * FROM customers WHERE id=$1', [id]))[0]; name = c?.name;
+      opening = num(c?.opening) + num((await q(`SELECT coalesce((SELECT sum(amount) FROM deliveries WHERE customer_id=$1 AND day<$2),0) - coalesce((SELECT sum(amount) FROM cust_payments WHERE customer_id=$1 AND day<$2),0) - coalesce((SELECT sum(amount) FROM returns WHERE party_type='cust' AND party_id=$1 AND day<$2),0) v`, [id, f]))[0].v);
+      rows = await q(`SELECT * FROM (SELECT day, 'HD-'||lpad(d.id::text,4,'0') bill, d.qty||' × '||p.name||CASE WHEN d.empties>0 THEN ' · '||d.empties||' empties back' ELSE '' END note, d.amount debit, 0 credit, d.created_at t FROM deliveries d JOIN products p ON p.id=d.product_id WHERE customer_id=$1 AND day BETWEEN $2 AND $3
+        UNION ALL SELECT day, 'RH-'||lpad(id::text,5,'0'), 'Payment · '||coalesce(method,''), 0, amount, created_at FROM cust_payments WHERE customer_id=$1 AND day BETWEEN $2 AND $3
+        UNION ALL SELECT day, 'RT-'||lpad(id::text,4,'0'), 'Sale return: '||qty, 0, amount, now() FROM returns WHERE party_type='cust' AND party_id=$1 AND day BETWEEN $2 AND $3) z ORDER BY day, t`, [id, f, x]);
+    }
+    let bal = opening; rows.forEach(r => { bal += num(r.debit) - num(r.credit); r.balance = bal; });
+    rows.unshift({ day: f, bill: '', note: 'Opening balance', debit: null, credit: null, balance: opening });
+    return { title: 'Party ledger — ' + name, cols: [C('day', 'Date', 'd'), C('bill', 'Ref'), C('note', 'Detail'), C('debit', 'Debit (bill)', 'rs', 1), C('credit', 'Credit (paid)', 'rs', 1), C('balance', 'Balance', 'rs')], rows, nogroup: 1, keepOrder: 1 };
+  },
+  performance: async (f, x) => {
+    const span = (new Date(x) - new Date(f)) / 864e5 + 1, pf = addDays(f, -span), pt = addDays(f, -1);
+    const sql = `SELECT k, party, zone, category, sum(n)::int bills, sum(q)::int qty, sum(v) amount, max(day) last FROM (
+      SELECT 'D'||d.id k, d.name party, d.area zone, 'Distributor' category, 1 n, (SELECT sum(qty) FROM order_items WHERE order_id=o.id) q, o.total v, o.dispatched_on AS day FROM orders o JOIN distributors d ON d.id=o.distributor_id WHERE o.dispatched_on BETWEEN $1 AND $2
+      UNION ALL SELECT 'C'||c.id, c.name, c.area, 'Home delivery', 1, x.qty, x.amount, x.day FROM deliveries x JOIN customers c ON c.id=x.customer_id WHERE x.qty>0 AND x.day BETWEEN $1 AND $2) z GROUP BY k, party, zone, category`;
+    const cur = await q(sql, [f, x]), prev = await q(sql, [pf, pt]);
+    const paid = Object.fromEntries((await q(`SELECT k, sum(v) v FROM (SELECT 'D'||distributor_id k, credit v FROM ledger WHERE kind='payment' AND day BETWEEN $1 AND $2 UNION ALL SELECT 'C'||customer_id, amount FROM cust_payments WHERE day BETWEEN $1 AND $2) z GROUP BY k`, [f, x])).map(r => [r.k, num(r.v)]));
+    const cb = await custBalances(), lb = await balances();
+    const rows = cur.map(r => { const p = prev.find(y => y.k === r.k); return { ...r, avg: Math.round(num(r.amount) / r.bills), paid: paid[r.k] || 0, balance: r.k[0] === 'D' ? lb[+r.k.slice(1)] || 0 : cb[+r.k.slice(1)] || 0, trend: p ? Math.round((num(r.amount) - num(p.amount)) / num(p.amount) * 100) : null }; })
+      .sort((a, b) => b.amount - a.amount);
+    rows.forEach((r, i) => r.rank = i + 1);
+    return { cols: [C('rank', '#', 'n'), C('party', 'Customer'), C('zone', 'Zone'), C('category', 'Category'), C('bills', 'Bills', 'n', 1), C('qty', 'Qty', 'n', 1), C('amount', 'Sales', 'rs', 1), C('avg', 'Avg bill', 'rs'), C('paid', 'Received', 'rs', 1), C('balance', 'Balance now', 'rs', 1), C('trend', 'vs previous period %', 'pct'), C('last', 'Last bill', 'd')], rows, keepOrder: 1 };
+  },
+  itemledger: async (f, x, o) => {
+    const prods = await q('SELECT * FROM products WHERE active ORDER BY sort');
+    const ids = o.item ? [+o.item] : prods.map(p => p.id);
+    const mv = await q("SELECT item_id, day, reason, sum(qty) q FROM stock_moves WHERE item_type='product' AND day BETWEEN $1 AND $2 AND item_id = ANY($3) GROUP BY item_id, day, reason", [f, x, ids]);
+    const open = Object.fromEntries((await q("SELECT item_id, sum(qty) q FROM stock_moves WHERE item_type='product' AND day<$1 AND item_id = ANY($2) GROUP BY item_id", [f, ids])).map(r => [r.item_id, num(r.q)]));
+    const sum = (m, re) => m.filter(r => re.test(r.reason)).reduce((s, r) => s + num(r.q), 0);
+    const row = (label, m, op) => { const inP = sum(m, /^Production|^Opening/), outD = -sum(m, /^Dispatch/), outH = -sum(m, /^Home/), ret = sum(m, /^Sale return/), adj = m.filter(r => !/^Production|^Opening|^Dispatch|^Home|^Sale return/.test(r.reason)).reduce((s, r) => s + num(r.q), 0);
+      return { label, opening: op, produced: inP, to_dist: outD, to_home: outH, returns: ret, adjust: adj, closing: op + inP - outD - outH + ret + adj }; };
+    let rows;
+    if (o.item) { let run = open[ids[0]] || 0; rows = []; const ds = [...new Set(mv.map(r => r.day))].sort(); for (const d of ds) { const r = row(dt2(d), mv.filter(z => z.day === d), run); run = r.closing; rows.push({ ...r, day: d }); } }
+    else rows = prods.map(p => row(p.name, mv.filter(z => z.item_id === p.id), open[p.id] || 0));
+    return { title: o.item ? 'Item ledger — ' + prods.find(p => p.id === +o.item)?.name : 'Item ledger — all products', cols: [C('label', o.item ? 'Date' : 'Item'), C('opening', 'Opening', 'n'), C('produced', 'Produced', 'n', 1), C('to_dist', 'To distributors', 'n', 1), C('to_home', 'Home delivery', 'n', 1), C('returns', 'Returns in', 'n', 1), C('adjust', 'Adjust / damaged', 'n', 1), C('closing', 'Closing', 'n')], rows, nogroup: 1, keepOrder: 1 };
+  },
+  parties: async () => {
+    const cb = await custBalances(), lb = await balances();
+    const ds = await q("SELECT 'D'||d.id k, d.name party, d.owner, d.phone, d.area zone, 'Distributor' category, d.credit_limit, d.active, '' \"user\", d.created_at::date since FROM distributors d");
+    const cs = await q("SELECT 'C'||c.id k, c.name party, '' owner, c.phone, c.area zone, 'Home delivery' category, 0 credit_limit, c.active, coalesce(u.name,'') \"user\", c.created_at::date since FROM customers c LEFT JOIN users u ON u.id=c.rider_id");
+    const rows = [...ds, ...cs].map(r => ({ ...r, status: r.active ? 'Active' : 'Stopped', balance: r.k[0] === 'D' ? lb[+r.k.slice(1)] || 0 : cb[+r.k.slice(1)] || 0 }));
+    return { cols: [C('party', 'Name'), C('owner', 'Owner'), C('phone', 'Phone'), C('zone', 'Zone'), C('category', 'Category'), C('user', 'Rider'), C('credit_limit', 'Credit limit', 'rs'), C('balance', 'Balance', 'rs', 1), C('status', 'Status'), C('since', 'Since', 'd')], rows, nodate: 1 };
+  },
+  stock: async () => {
+    const ps = await productStock(), ms = await materialStock();
+    const rows = [...(await q('SELECT * FROM products WHERE active ORDER BY sort')).map(p => ({ item: p.name, category: 'Finished goods', unit: p.unit, stock: ps[p.id] || 0, rate: p.cost, value: (ps[p.id] || 0) * p.cost, level: p.low_stock, status: (ps[p.id] || 0) <= p.low_stock ? 'LOW' : 'OK' })),
+      ...(await q('SELECT * FROM materials WHERE active ORDER BY id')).map(m => ({ item: m.name, category: 'Raw material', unit: m.unit, stock: +(ms[m.id] || 0).toFixed(2), rate: +m.cost, value: Math.round((ms[m.id] || 0) * m.cost), level: m.reorder, status: (ms[m.id] || 0) <= m.reorder ? 'REORDER' : 'OK' }))];
+    return { cols: [C('item', 'Item'), C('category', 'Category'), C('unit', 'Unit'), C('stock', 'In stock', 'n'), C('level', 'Min / reorder', 'n'), C('rate', 'Cost rate', 'rs'), C('value', 'Stock value', 'rs', 1), C('status', 'Status')], rows, nodate: 1 };
+  },
+  ageing: async () => {
+    const T = today(), rows = [];
+    const bucket = (debits, bal) => { const b = { a0: 0, a8: 0, a16: 0, a31: 0, a61: 0 }; let left = bal;
+      for (const d of debits.sort((p, q2) => p.day < q2.day ? 1 : -1)) { if (left <= 0) break; const take = Math.min(left, d.v); left -= take; const age = (new Date(T) - new Date(d.day)) / 864e5;
+        b[age <= 7 ? 'a0' : age <= 15 ? 'a8' : age <= 30 ? 'a16' : age <= 60 ? 'a31' : 'a61'] += take; }
+      if (left > 0) b.a61 += left; return b; };
+    const lb = await balances(), cb = await custBalances();
+    const ld = await q("SELECT distributor_id id, day, debit v FROM ledger WHERE debit>0");
+    for (const d of await q('SELECT * FROM distributors')) if ((lb[d.id] || 0) > 0) rows.push({ party: d.name, zone: d.area, category: 'Distributor', phone: d.phone, balance: lb[d.id], ...bucket(ld.filter(x => x.id === d.id).map(x => ({ day: x.day, v: num(x.v) })), lb[d.id]) });
+    const cd = await q('SELECT customer_id id, day, amount v FROM deliveries WHERE amount>0');
+    for (const c of await q('SELECT c.*, u.name rider FROM customers c LEFT JOIN users u ON u.id=c.rider_id')) if ((cb[c.id] || 0) > 0) rows.push({ party: c.name, zone: c.area, category: 'Home delivery', phone: c.phone, user: c.rider || '', balance: cb[c.id], ...bucket([...cd.filter(x => x.id === c.id).map(x => ({ day: x.day, v: num(x.v) })), { day: String(c.created_at.toISOString?.() || c.created_at).slice(0, 10), v: num(c.opening) }], cb[c.id]) });
+    rows.sort((a, b) => b.balance - a.balance);
+    return { cols: [C('party', 'Customer'), C('zone', 'Zone'), C('category', 'Category'), C('phone', 'Phone'), C('a0', '0–7 days', 'rs', 1), C('a8', '8–15', 'rs', 1), C('a16', '16–30', 'rs', 1), C('a31', '31–60', 'rs', 1), C('a61', '60+ days', 'rs', 1), C('balance', 'Total due', 'rs', 1)], rows, nodate: 1, keepOrder: 1 };
+  },
+  payables: async () => {
+    const T = today();
+    const rows = (await q(`SELECT s.name party, s.items item, s.phone, coalesce((SELECT sum(amount) FROM purchases WHERE supplier_id=s.id),0) purchased, coalesce((SELECT sum(amount) FROM supplier_payments WHERE supplier_id=s.id),0) paid, (SELECT max(day) FROM purchases WHERE supplier_id=s.id) last FROM suppliers s`))
+      .map(r => ({ ...r, payable: num(r.purchased) - num(r.paid), days: r.last ? Math.round((new Date(T) - new Date(r.last)) / 864e5) : null }));
+    return { cols: [C('party', 'Supplier'), C('item', 'Supplies'), C('phone', 'Phone'), C('purchased', 'Purchased', 'rs', 1), C('paid', 'Paid', 'rs', 1), C('payable', 'Payable', 'rs', 1), C('last', 'Last purchase', 'd'), C('days', 'Days since', 'n')], rows, nodate: 1 };
+  },
+  expenses: async (f, x) => ({
+    cols: [C('day', 'Date', 'd'), C('category', 'Head'), C('note', 'Detail'), C('item', 'Paid by'), C('amount', 'Amount', 'rs', 1), C('user', 'Entered by')],
+    rows: await q(`SELECT day, category, coalesce(note,'') note, coalesce(method,'') item, amount, coalesce(user_name,'') "user", '' party, '' zone FROM expenses WHERE day BETWEEN $1 AND $2`, [f, x]),
+    groupLabels: { category: 'Head wise', item: 'Method wise' } }),
+  riders: async (f, x) => {
+    const rows = await q(`SELECT coalesce(d.rider_name,'—') "user", count(DISTINCT d.customer_id||'-'||d.day)::int stops, count(DISTINCT d.customer_id)::int customers, sum(d.qty)::int qty, sum(d.empties)::int empties, sum(d.amount) amount,
+      coalesce((SELECT sum(amount) FROM cust_payments p WHERE p.user_name=d.rider_name AND p.day BETWEEN $1 AND $2),0) cash FROM deliveries d WHERE d.day BETWEEN $1 AND $2 GROUP BY d.rider_name ORDER BY amount DESC`, [f, x]);
+    return { cols: [C('user', 'Rider / user'), C('stops', 'Stops', 'n', 1), C('customers', 'Customers', 'n', 1), C('qty', 'Bottles', 'n', 1), C('empties', 'Empties back', 'n', 1), C('amount', 'Sales', 'rs', 1), C('cash', 'Cash collected', 'rs', 1)], rows, nogroup: 1, keepOrder: 1 };
+  },
+  production: async (f, x) => ({
+    cols: [C('day', 'Date', 'd'), C('bill', 'Batch'), C('item', 'Item'), C('qty', 'Qty', 'n', 1), C('litres', 'Litres', 'n', 1), C('tds', 'TDS', 'n'), C('ph', 'pH', 'n'), C('user', 'Operator')],
+    rows: await q(`SELECT b.day, b.batch_no bill, p.name item, b.qty, b.qty*p.litres litres, b.tds, b.ph, coalesce(b.operator,'') "user", '' party, '' zone, 'Production' category FROM batches b JOIN products p ON p.id=b.product_id WHERE b.day BETWEEN $1 AND $2`, [f, x]) }),
+};
+const dt2 = d => d;
+const rs0 = v => 'Rs ' + Math.round(v).toLocaleString('en-US');
+function dt(d) { return new Date(d + 'T00:00:00Z').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', timeZone: 'UTC' }); }
+const nf = n => Math.round(n).toLocaleString('en-US');
+app.get('/api/rep-meta', need('reports'), wrap(async () => ({
+  parties: [...(await q("SELECT 'D'||id id, name || ' (distributor)' name FROM distributors ORDER BY name")), ...(await q("SELECT 'C'||id id, name || ' (' || coalesce(area,'home') || ')' name FROM customers ORDER BY name"))],
+  items: await q('SELECT id, name FROM products WHERE active ORDER BY sort'),
+  users: (await q(`SELECT DISTINCT u FROM (SELECT name u FROM users UNION SELECT created_by FROM orders UNION SELECT rider_name FROM deliveries UNION SELECT user_name FROM cust_payments UNION SELECT user_name FROM ledger UNION SELECT operator FROM batches) z WHERE u IS NOT NULL AND u <> '' ORDER BY u`)).map(r => r.u),
+})));
+app.get('/api/rep/:name', need('reports'), wrap(async req => {
+  const fn = REPORTS[req.params.name]; if (!fn) throw new Bad('Unknown report', 404);
+  const to = req.query.to || today(), from = req.query.from || to.slice(0, 8) + '01';
+  if (from > to) throw new Bad('Start date is after end date');
+  const r = await fn(from, to, req.query);
+  r.rows.forEach(row => { for (const k of Object.keys(row)) if (row[k] instanceof Date) row[k] = row[k].toISOString().slice(0, 10); });
+  return { from, to, ...r };
+}));
+
 // ---------- distributor portal ----------
 app.get('/api/portal', need('portal'), wrap(async req => {
   if (req.user.role !== 'distributor') throw new Bad('Distributor login only', 403);
@@ -839,10 +1160,10 @@ app.post('/api/materials', need('admin', 'inventory'), wrap(async req => {
   else await q('INSERT INTO materials (name,unit,reorder,cost) VALUES ($1,$2,$3,$4)', [b.name, b.unit || 'pcs', int(b.reorder), num(b.cost)]);
 }));
 app.put('/api/settings', need('admin'), wrap(async req => {
-  for (const k of ['company', 'city', 'phone']) if (req.body[k] !== undefined) await q('INSERT INTO settings VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2', [k, String(req.body[k])]);
+  for (const k of ['company', 'city', 'phone', 'address', 'logo']) if (req.body[k] !== undefined) await q('INSERT INTO settings VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2', [k, String(req.body[k])]);
 }));
 app.post('/api/demo/reset', need('admin'), wrap(async () => {
-  await pool.query('DROP TABLE IF EXISTS cust_payments, deliveries, customers, sessions, users, ledger, empties, order_items, orders, readings, devices, batches, stock_moves, distributor_rates, bom, purchases, supplier_payments, suppliers, expenses, materials, products, distributors, settings CASCADE');
+  await pool.query('DROP TABLE IF EXISTS returns, cust_payments, deliveries, customers, sessions, users, ledger, empties, order_items, orders, readings, devices, batches, stock_moves, distributor_rates, bom, purchases, supplier_payments, suppliers, expenses, materials, products, distributors, settings CASCADE');
   await migrate();
 }));
 
