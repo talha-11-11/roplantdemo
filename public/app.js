@@ -87,7 +87,7 @@ function page(title, sub, actions = '') {
 }
 async function route() {
   if (!ME) return;
-  clearInterval(timer);
+  clearInterval(timer); window._paint = null;
   const [r, arg] = (location.hash.replace(/^#\//, '') || '').split('/');
   const allowed = NAV.filter(n => n[3]()).map(n => n[0]);
   const name = allowed.includes(r) || (r === 'distributor' && has('distributors')) || (r === 'customer' && (has('home') || has('route'))) ? r : allowed[0];
@@ -574,34 +574,97 @@ const SCHED = { daily: 'Daily', alt: 'Alternate days', weekly: 'Weekly', oncall:
 const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const schedText = c => c.schedule === 'weekly' ? 'Weekly · ' + (WD[c.weekday] || '') : SCHED[c.schedule] || c.schedule;
 const homeProducts = () => ME.products.filter(p => p.unit === 'can' || p.returnable).length ? ME.products.filter(p => p.unit === 'can' || p.returnable) : ME.products;
+// ---------- inline delivery card (everything on the card, like Pak Pure Pani) ----------
+window._st = {};
+const homeRate = (c, pid) => pid === c.product_id && c.rate ? c.rate : (ME.products.find(p => p.id === pid)?.home_price || ME.products.find(p => p.id === pid)?.price || 0);
+const pById = pid => ME.products.find(p => p.id === pid) || {};
+function stOf(c) {
+  return window._st[c.id] ||= { items: { [c.product_id]: c.qty }, empties: c.returnable ? c.qty : 0, cashMode: 'none', cash: 0, method: 'Cash', next: 'auto', pick: '', open: false };
+}
+function calc(c) {
+  const s = stOf(c);
+  const amount = Object.entries(s.items).reduce((t, [pid, q]) => t + q * homeRate(c, +pid), 0);
+  const qty = Object.values(s.items).reduce((t, q) => t + q, 0);
+  const cash = s.cashMode === 'none' ? 0 : s.cashMode === 'this' ? amount : s.cashMode === 'full' ? Math.max(0, c.balance + amount) : (+s.cash || 0);
+  const nextDate = s.next === 'auto' ? '' : s.next === 'pick' ? s.pick : addD(ME.today, +s.next);
+  return { amount, qty, cash, after: c.balance + amount - cash, nextDate };
+}
+const addD = (d, n) => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+function msgOf(c) {
+  const s = stOf(c), k = calc(c);
+  const lines = Object.entries(s.items).filter(([, q]) => q > 0).map(([pid, q]) => `${q} × ${pById(+pid).name}`);
+  return `Assalam o Alaikum ${c.name},\n${ME.settings.company}: aaj delivery ho gayi ✅\n${lines.join('\n')}\n${s.empties ? `Khali bottle wapis: ${s.empties}\n` : ''}Aaj ka bill: ${rs(k.amount)}\n${k.cash ? `Wusooli: ${rs(k.cash)}\n` : ''}Is mahine total: ${c.month_qty + k.qty} bottle\nBaqaya raqam: ${rs(k.after)}\n${k.nextDate ? `Agli delivery: ${dt(k.nextDate)}\n` : ''}Shukriya!`;
+}
+const chip = (on, label, click, cls = '') => `<button type="button" class="chip ${on ? 'on' : ''} ${cls}" onclick="${click}">${label}</button>`;
 function custCard(c, rider) {
-  const done = c.today_qty > 0;
-  return `<div class="mcard cust ${done ? 'done' : ''}">
+  const s = stOf(c), k = calc(c), done = c.today_qty > 0, open = !done || s.open;
+  const others = homeProducts().filter(p => !(p.id in s.items));
+  const hasRet = Object.keys(s.items).some(pid => pById(+pid).returnable);
+  const nextLbl = c.next_date ? 'Next: ' + dt(c.next_date) : schedText(c);
+  let h = `<div class="mcard cust ${done ? 'done' : ''}" id="cc-${c.id}">
     <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap">
-      <div style="min-width:0"><a class="b" href="#/customer/${c.id}">${esc(c.name)}</a>${c.active ? '' : ' <span class="pill">inactive</span>'}
-        <div class="small mut">${esc(c.address || c.area || '')}</div>
-        <div class="small mut">${c.qty} × ${esc(c.product || '')} · ${schedText(c)}${!rider && c.rider ? ' · 🛵 ' + esc(c.rider) : ''}</div></div>
-      <div style="text-align:right;flex:none"><div class="b ${c.balance > 0 ? 'red' : 'green'}">${rs(c.balance)}</div><div class="small mut">${c.returnable ? nf(c.empties_held) + ' cans out' : ''}</div></div></div>
-    <div class="row" style="justify-content:space-between;margin-top:10px">
-      <div class="small">${done ? `<span class="pill ok">✓ ${c.today_qty} delivered today</span>` : c.due ? '<span class="pill warn">due today</span>' : '<span class="pill">not due</span>'} <span class="mut">· month ${nf(c.month_qty)}</span></div>
-      <div class="row">${c.phone ? `<a class="btn sm" href="tel:${esc(c.phone)}">📞</a>` : ''}${done
-        ? `<button class="btn sm" onclick="deliverForm(${c.id})">+ More</button>`
-        : `<button class="btn sm" title="Change bottles / add cash" onclick="deliverForm(${c.id})">✎</button>${c.phone
-          ? `<a class="btn sm g dbtn" href="${wa(c.phone, quickMsg(c))}" target="_blank" rel="noopener" onclick="quickDeliver(${c.id})">✓ Deliver &amp; WhatsApp</a>`
-          : `<button class="btn sm g dbtn" onclick="quickDeliver(${c.id})">✓ Deliver</button>`}`}</div></div></div>`;
+      <div style="min-width:0"><a class="b cname" href="#/customer/${c.id}">${esc(c.name)}</a>
+        <div class="small mut">${esc(c.address || c.area || '')}${!rider && c.rider ? ' · 🛵 ' + esc(c.rider) : ''}</div>
+        <div class="small"><span class="pl">This month: ${nf(c.month_qty)}</span> · <span class="mut">${nextLbl}</span>${c.returnable ? ` · <span class="mut">${nf(c.empties_held)} cans out</span>` : ''}</div></div>
+      <div style="text-align:right;flex:none"><div class="b ${c.balance > 0 ? 'red' : 'green'}">${c.balance > 0 ? rs(c.balance) : 'Clear'}</div>${c.phone ? `<a class="btn sm" style="margin-top:4px" href="tel:${esc(c.phone)}">📞</a>` : ''}</div></div>`;
+  if (done && !s.open) return h + `<div class="row" style="justify-content:space-between;margin-top:10px"><span class="pill ok">✓ ${c.today_qty} delivered today</span><button class="btn sm" onclick="cs(${c.id},'open')">+ Deliver more</button></div></div>`;
+  h += `<div class="lines">` + Object.entries(s.items).map(([pid, q]) => `<div class="prow"><div><b>${esc(pById(+pid).name)}</b><div class="small mut">Rs ${nf(homeRate(c, +pid))} each</div></div>
+      <div class="stp"><button type="button" onclick="cs(${c.id},'q',${pid},-1)">−</button><span>${q}</span><button type="button" onclick="cs(${c.id},'q',${pid},1)">+</button></div></div>`).join('') +
+    others.map(p => `<a class="addp" onclick="cs(${c.id},'add',${p.id})">＋ Add ${esc(p.name)}</a>`).join('') +
+    (hasRet ? `<div class="prow"><div><b>Empty bottles back</b></div><div class="stp"><button type="button" onclick="cs(${c.id},'e',-1)">−</button><span>${s.empties}</span><button type="button" onclick="cs(${c.id},'e',1)">+</button></div></div>` : '') + `</div>
+    <div class="cashbox"><div class="b small" style="margin-bottom:6px;color:#3f6212">Cash received now</div><div class="chips">
+      ${chip(s.cashMode === 'none', 'No cash', `cs(${c.id},'cm','none')`, 'dark')}${chip(s.cashMode === 'this', 'This delivery · ' + rs(k.amount), `cs(${c.id},'cm','this')`, 'dark')}${c.balance > 0 ? chip(s.cashMode === 'full', 'Full balance · ' + rs(c.balance + k.amount), `cs(${c.id},'cm','full')`, 'dark') : ''}</div>
+      <input type="number" inputmode="numeric" placeholder="Other amount Rs" value="${s.cashMode === 'other' ? esc(s.cash) : ''}" oninput="cash(${c.id},this.value)">
+      ${k.cash ? `<div class="chips" style="margin-top:6px">${['Cash', 'JazzCash', 'Easypaisa'].map(m => chip(s.method === m, m, `cs(${c.id},'m','${m}')`)).join('')}</div>` : ''}</div>
+    <div class="b small" style="margin:10px 0 6px">Next delivery</div><div class="chips">
+      ${[['1', 'Tomorrow'], ['2', '2 days'], ['3', '3 days'], ['7', '1 week']].map(([v, l]) => chip(s.next === v, l, `cs(${c.id},'n','${v}')`)).join('')}
+      <label class="chip ${s.next === 'pick' ? 'on' : ''}" style="position:relative">${s.next === 'pick' && s.pick ? dt(s.pick) : 'Pick date'}<input type="date" min="${ME.today}" value="${s.pick}" onchange="cs(${c.id},'pick',this.value)" style="position:absolute;inset:0;opacity:0"></label>
+      ${chip(s.next === 'auto', c.next_date ? 'Not set' : 'Auto · ' + SCHED[c.schedule], `cs(${c.id},'n','auto')`)}</div>
+    <div class="billline" id="bl-${c.id}">${billLine(c)}</div>
+    ${c.phone ? `<a class="btn g dbig" id="wa-${c.id}" href="${wa(c.phone, msgOf(c))}" target="_blank" rel="noopener" onclick="return quickDeliver(${c.id})">✓ Deliver &amp; WhatsApp</a>`
+      : `<button class="btn g dbig" onclick="quickDeliver(${c.id})">✓ Deliver</button>`}
+    ${done ? `<button class="btn sm" style="width:100%;justify-content:center;margin-top:6px" onclick="cs(${c.id},'close')">Close</button>` : ''}</div>`;
+  return h;
 }
-// one-tap delivery: saves the usual bottles and the link opens WhatsApp with the message ready (like Pak Pure Pani)
-function quickMsg(c) {
-  const amt = c.qty * (c.rate || 0), bal = c.balance + amt;
-  return `Assalam o Alaikum ${c.name},\n${ME.settings.company}: aaj ${c.qty} ${c.product || 'bottle'} deliver ki gayi.\n${c.returnable ? `Khali bottle wapis: ${c.qty}\n` : ''}Is mahine total: ${c.month_qty + c.qty} bottle\nBaqaya raqam: ${rs(bal)}\nShukriya!`;
-}
-window.quickDeliver = id => {
-  const c = window._custs.find(x => x.id === id); if (!c || c._busy) return; c._busy = true;
-  fetch('/api/deliveries', { method: 'POST', keepalive: true, credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ customer_id: id, qty: c.qty, product_id: c.product_id, empties: c.returnable ? c.qty : 0 }) })
-    .then(r => r.json().then(j => { if (!r.ok) throw new Error(j.error || 'Not saved'); toast(`✓ ${c.name}: ${c.qty} delivered`); route(); }))
-    .catch(e => { c._busy = false; toast(e.message + ' — delivery NOT saved', true); });
+function billLine(c) { const k = calc(c); return `Bill ${rs(k.amount)}${k.cash ? ` − cash ${rs(k.cash)}` : ''} → balance <b class="${k.after > 0 ? 'red' : 'green'}">${k.after > 0 ? rs(k.after) : 'all clear'}</b>`; }
+function repaintCard(id) { const c = window._custs.find(x => x.id === id), el = document.getElementById('cc-' + id); if (c && el) el.outerHTML = custCard(c, has('route')); }
+window.cs = (id, act, a, b) => {
+  const c = window._custs.find(x => x.id === id), s = stOf(c);
+  if (act === 'q') { s.items[a] = Math.max(0, (s.items[a] || 0) + b); if (pById(a).returnable) s.empties = Math.max(0, s.empties + b); }
+  if (act === 'add') { s.items[a] = 1; if (pById(a).returnable) s.empties += 1; }
+  if (act === 'e') s.empties = Math.max(0, s.empties + a);
+  if (act === 'cm') { s.cashMode = a; s.cash = 0; }
+  if (act === 'm') s.method = a;
+  if (act === 'n') s.next = a;
+  if (act === 'pick') { s.next = 'pick'; s.pick = a; }
+  if (act === 'open') s.open = true;
+  if (act === 'close') s.open = false;
+  repaintCard(id);
 };
+window.cash = (id, v) => {
+  const c = window._custs.find(x => x.id === id), s = stOf(c);
+  s.cashMode = v ? 'other' : 'none'; s.cash = v;
+  document.getElementById('bl-' + id).innerHTML = billLine(c);
+  const a = document.getElementById('wa-' + id); if (a) a.href = wa(c.phone, msgOf(c));
+  document.querySelectorAll(`#cc-${id} .cashbox .chips:first-of-type .chip`).forEach(e => e.classList.remove('on'));
+};
+// one tap: saves the delivery and the link opens WhatsApp with the message ready
+window.quickDeliver = id => {
+  const c = window._custs.find(x => x.id === id), s = stOf(c), k = calc(c);
+  if (c._busy) return false;
+  if (!k.qty && !s.empties && !k.cash) { toast('Add bottles, empties or cash first', true); return false; }
+  const a = document.getElementById('wa-' + id); if (a) a.href = wa(c.phone, msgOf(c));
+  c._busy = true;
+  const items = Object.entries(s.items).map(([pid, q]) => ({ product_id: +pid, qty: q }));
+  fetch('/api/deliveries', { method: 'POST', keepalive: true, credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ customer_id: id, items, empties: s.empties, cash: k.cash, method: s.method, next_date: s.next === 'auto' ? (c.next_date ? '' : undefined) : k.nextDate }) })
+    .then(r => r.json().then(j => { if (!r.ok) throw new Error(j.error || 'Not saved'); delete window._st[id]; toast(`✓ ${c.name} saved`); softRefresh(); }))
+    .catch(e => { c._busy = false; toast(e.message + ' — delivery NOT saved', true); });
+  return true;
+};
+// refresh the list in place (keeps the rider's scroll position, no "Loading…")
+window.softRefresh = async () => { if (!window._paint) return route(); try { const d = await api('/home'); window._hd = d; window._custs = d.customers; window._paint(); } catch (e) { toast(e.message, true); } };
+
 window._custs = [];
 window.deliverForm = id => {
   const c = window._custs.find(x => x.id === id);
@@ -665,16 +728,39 @@ function routeSummary(d) {
   return `<div class="grid g4">
     <div class="card kpi"><div class="l">Delivered today</div><div class="v">${done.length}<span class="mut" style="font-size:14px"> / ${due.length} due</span></div><div class="bar" style="margin-top:6px"><i style="width:${due.length ? Math.min(100, done.length / due.length * 100) : 0}%;background:#16a34a"></i></div></div>
     <div class="card kpi"><div class="l">Bottles out today</div><div class="v">${nf(qty)}</div><div class="s">${nf(emp)} empties back</div></div>
-    <div class="card kpi"><div class="l">Cash collected today</div><div class="v green">${rs(cash)}</div><div class="s">${d.cash.map(x => `${esc(x.method)} ${rs(x.v)}`).join(' · ') || '—'}</div></div>
+    <div class="card kpi"><div class="l">Cash collected today</div><div class="v green">${rs(cash)}</div><div class="s">${Object.entries(d.cash.reduce((o, x) => (o[x.method] = (o[x.method] || 0) + x.v, o), {})).map(([k, v]) => `${esc(k)} ${rs(v)}`).join(' · ') || '—'}</div></div>
     <div class="card kpi"><div class="l">Customers balance</div><div class="v red">${rs(act.reduce((s, c) => s + Math.max(0, c.balance), 0))}</div><div class="s">${act.length} active customers</div></div></div>`;
 }
-PAGES.route = async (m, arg) => {
-  const filter = arg || 'due';
-  const d = await api('/home'); window._custs = d.customers;
-  m.innerHTML = page('My Route', `${dt(d.day)} · ${esc(ME.user.name)}`, '<button class="btn p" onclick="custForm()">+ New customer</button>') + routeSummary(d) +
-    `<div class="tabs" style="margin-top:14px">${[['due', `To deliver (${d.customers.filter(c => c.active && c.due && !c.today_qty).length})`], ['done', `Delivered (${d.customers.filter(c => c.today_qty > 0).length})`], ['allc', 'All my customers']].map(t => `<a href="#/route/${t[0]}" class="${filter === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>
-    <input id="srch" placeholder="🔍 Search name, house, phone…" style="margin-bottom:4px"><div id="rl">${routeList(d, true, filter === 'allc' ? 'active' : filter)}</div>`;
-  $('#srch').oninput = e => $('#rl').innerHTML = routeList(d, true, filter === 'allc' ? 'active' : filter, e.target.value);
+window._rf = 'due'; window._rq = '';
+function routeChips(d) {
+  const act = d.customers.filter(c => c.active);
+  const due = act.filter(c => c.due && !c.today_qty).length, done = act.filter(c => c.today_qty > 0).length;
+  const areas = [...new Set(act.map(c => c.area || '—'))];
+  const ch = (k, l) => `<button class="rchip ${window._rf === k ? 'on' : ''} ${k === 'due' ? 'due' : ''}" onclick="window._rf='${k.replace(/'/g, "\\'")}';_paint()">${l}</button>`;
+  return ch('due', `🔔 Due today · ${due}`) + ch('done', `✓ Delivered · ${done}`) + areas.map(a => ch('area:' + a, `${esc(a)} · ${act.filter(c => (c.area || '—') === a).length}`)).join('') + ch('all', `All · ${act.length}`);
+}
+function filtered(d) {
+  let list = d.customers.filter(c => c.active), f = window._rf;
+  if (f === 'due') list = list.filter(c => c.due && !c.today_qty);
+  else if (f === 'done') list = list.filter(c => c.today_qty > 0);
+  else if (f.startsWith('area:')) list = list.filter(c => (c.area || '—') === f.slice(5));
+  const q = (window._rq || '').toLowerCase();
+  if (q) list = d.customers.filter(c => (c.name + ' ' + (c.address || '') + ' ' + (c.area || '') + ' ' + (c.phone || '')).toLowerCase().includes(q));
+  return list;
+}
+function paintRoute(rider) {
+  const d = window._hd, list = filtered(d), areas = [...new Set(list.map(c => c.area || '—'))];
+  $('#sum').innerHTML = routeSummary(d);
+  $('#chips').innerHTML = routeChips(d);
+  $('#rl').innerHTML = areas.map(a => `<div class="small b mut agrp">📍 ${esc(a)} (${list.filter(c => (c.area || '—') === a).length})</div>` + list.filter(c => (c.area || '—') === a).map(c => custCard(c, rider)).join('')).join('')
+    || `<div class="card mut" style="text-align:center;padding:30px">${window._rf === 'due' ? '🎉 All due deliveries done for today' : 'Nobody here.'}</div>`;
+}
+PAGES.route = async m => {
+  const d = await api('/home'); window._hd = d; window._custs = d.customers;
+  m.innerHTML = page('My Route', `${dt(d.day)} · ${esc(ME.user.name)}`, '<button class="btn p" onclick="custForm()">+ New customer</button>') +
+    `<div id="sum"></div><div class="rchips" id="chips"></div><input id="srch" placeholder="🔍 Search name, house, phone…" value="${esc(window._rq)}" style="margin-bottom:4px"><div id="rl"></div>`;
+  window._paint = () => paintRoute(true); window._paint();
+  $('#srch').oninput = e => { window._rq = e.target.value; $('#rl').innerHTML = ''; paintRoute(true); };
 };
 PAGES.rcustomers = async m => { location.hash = '#/route/allc'; };
 PAGES.home = async (m, arg) => {
@@ -683,8 +769,7 @@ PAGES.home = async (m, arg) => {
   const view = riderF ? { ...d, customers: d.customers.filter(c => String(c.rider_id) === riderF) } : d;
   let body = '';
   if (tab === 'route') body = `<div class="row" style="margin-bottom:8px"><select style="width:auto" onchange="location.hash='#/home/route'+(this.value?':'+this.value:'')"><option value="">All riders</option>${opt(d.riders, riderF)}</select>
-      <input id="srch" placeholder="🔍 Search customer…" style="flex:1;min-width:160px"></div>
-    <div class="cgrid" id="rl">${routeList(view, false, 'active')}</div>`;
+      <input id="srch" placeholder="🔍 Search customer…" value="${esc(window._rq)}" style="flex:1;min-width:160px"></div><div class="rchips" id="chips"></div><div class="cgrid" id="rl"></div>`;
   if (tab === 'customers') body = `<div class="card"><div class="tw"><table class="dtable2"><tr><th>Customer</th><th>Area</th><th>Rider</th><th>Schedule</th><th class="n">Rate</th><th class="n">This month</th><th class="n">Empties</th><th class="n">Balance</th></tr>
     ${d.customers.map(c => `<tr class="click" onclick="location.hash='#/customer/${c.id}'"><td class="b">${esc(c.name)}${c.active ? '' : ' <span class="pill">stopped</span>'}<div class="small mut">${esc(c.phone || '')}</div></td><td>${esc(c.area || '')}</td><td>${esc(c.rider || '—')}</td><td class="small">${c.qty} × ${esc(c.product || '')}<br>${schedText(c)}</td><td class="n">${rs(c.rate)}</td><td class="n">${nf(c.month_qty)}</td><td class="n">${c.returnable ? nf(c.empties_held) : ''}</td><td class="n b ${c.balance > 0 ? 'red' : 'green'}">${rs(c.balance)}</td></tr>`).join('')}</table></div></div>`;
   if (tab === 'log') body = `<div class="card"><h3>Today’s deliveries</h3><div class="tw"><table><tr><th>Time</th><th>Customer</th><th>Product</th><th class="n">Qty</th><th class="n">Empties</th><th class="n">Amount</th><th>Rider</th><th></th></tr>
@@ -694,9 +779,15 @@ PAGES.home = async (m, arg) => {
     body = `<div class="card"><h3>Cash with riders today</h3><table><tr><th>Collected by</th><th>Breakdown</th><th class="n">Total</th></tr>${Object.entries(by).map(([k, v]) => `<tr><td class="b">${esc(k)}</td><td class="small">${v.m.join(' · ')}</td><td class="n b">${rs(v.t)}</td></tr>`).join('') || '<tr><td colspan=3 class="mut">Nothing collected yet</td></tr>'}</table>
       <p class="small mut">Cash collected on delivery goes into the cash book automatically. Match it with what each rider hands over in the evening.</p></div>`;
   }
-  m.innerHTML = page('Home Delivery', 'Door-to-door customers, daily routes, riders and monthly bills', '<button class="btn p" onclick="custForm()">+ Add customer</button>') + routeSummary(d) +
+  window._paint = null;
+  m.innerHTML = page('Home Delivery', 'Door-to-door customers, daily routes, riders and monthly bills', '<button class="btn p" onclick="custForm()">+ Add customer</button>') + `<div id="sum">${routeSummary(d)}</div>` +
     `<div class="tabs" style="margin-top:14px">${[['route', 'Today’s route'], ['customers', `Customers (${d.customers.length})`], ['log', 'Delivery log'], ['cash', 'Rider cash']].map(t => `<a href="#/home/${t[0]}" class="${tab === t[0] ? 'on' : ''}">${t[1]}</a>`).join('')}</div>` + body;
-  const s = $('#srch'); if (s) s.oninput = e => $('#rl').innerHTML = routeList(view, false, 'active', e.target.value);
+  if (tab === 'route') {
+    window._hd = view; window._custs = view.customers;
+    window._paint = async function () { if (window._hd !== view && riderF) window._hd = { ...window._hd, customers: window._hd.customers.filter(c => String(c.rider_id) === riderF) }; paintRoute(false); };
+    window._paint();
+    $('#srch').oninput = e => { window._rq = e.target.value; paintRoute(false); };
+  }
 };
 PAGES.customer = async (m, arg) => {
   const [id, mon] = (arg || '').split(':');
@@ -705,7 +796,7 @@ PAGES.customer = async (m, arg) => {
   const billMsg = `Assalam o Alaikum ${c.name},\n${ME.settings.company} — ${mName} ka bill\n\nBottles: ${c.month_qty} (${c.product})\nIs mahine ka bill: ${rs(c.bill)}\nPichla baqaya: ${rs(c.previous)}\nWusool: ${rs(c.paid)}\nKul baqaya: ${rs(c.closing)}\n${c.returnable ? `Khali bottle aap ke paas: ${c.empties_held}\n` : ''}\nShukriya!`;
   const rows = [...c.deliveries.map(x => ({ day: x.day, t: 'd', x })), ...c.payments.map(x => ({ day: x.day, t: 'p', x }))].sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0);
   m.innerHTML = page(esc(c.name), `${esc(c.address || '')} · ${esc(c.phone || '')}${c.rider ? ' · 🛵 ' + esc(c.rider) : ''}`,
-    `<a class="btn" href="${has('route') ? '#/route/allc' : '#/home/customers'}">← Back</a><button class="btn" onclick='custForm(window._cust)'>Edit</button><button class="btn g" onclick="deliverForm(${c.id})">Deliver</button><button class="btn p" onclick="custPay(${c.id})">+ Payment</button>`) +
+    `<a class="btn" href="${has('route') ? '#/route/allc' : '#/home/customers'}">← Back</a><button class="btn" onclick='custForm(window._cust)'>Edit</button><a class="btn g" href="${has('route') ? '#/route' : '#/home/route'}" onclick="window._rq='${esc(c.name).replace(/'/g, '')}'">Deliver</a><button class="btn p" onclick="custPay(${c.id})">+ Payment</button>`) +
     `<div class="grid g4"><div class="card kpi"><div class="l">Balance due now</div><div class="v ${c.balance > 0 ? 'red' : 'green'}">${rs(c.balance)}</div><div class="s">${c.usual_qty} × ${esc(c.product || '')} @ ${rs(c.rate)} · ${schedText(c)}</div></div>
     <div class="card kpi"><div class="l">${mName} bottles</div><div class="v">${nf(c.month_qty)}</div><div class="s">Bill ${rs(c.bill)}</div></div>
     <div class="card kpi"><div class="l">Paid in ${mName.split(' ')[0]}</div><div class="v green">${rs(c.paid)}</div></div>

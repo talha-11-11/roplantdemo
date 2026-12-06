@@ -101,3 +101,23 @@ pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
 @media (max-width:760px){.cgrid{display:block}}
 @media (max-width:760px){.hide-m{display:none}.billt table{min-width:0!important}.billt td,.billt th{font-size:13px}}
 .dbtn{font-weight:600;padding:8px 12px!important}
+
+.rchips{display:flex;gap:8px;overflow-x:auto;padding:12px 0 10px;scrollbar-width:none}.rchips::-webkit-scrollbar{display:none}
+.rchip{flex:none;border:1px solid #cbd5e1;background:#fff;border-radius:99px;padding:9px 16px;font-weight:600;font-size:14px;cursor:pointer;color:#1e3a5f}
+.rchip.on{background:#0b5cab;border-color:#0b5cab;color:#fff}.rchip.due{background:#fefce8;border-color:#facc15;color:#854d0e}.rchip.due.on{background:#ca8a04;border-color:#ca8a04;color:#fff}
+.agrp{margin:12px 0 6px}
+.cust .cname{font-size:17px;color:var(--ink)}.cust .pl{color:var(--blue);font-weight:600}
+.lines{margin-top:10px}
+.prow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #f1f5f9}
+.stp{display:flex;align-items:center;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;flex:none}
+.stp button{width:46px;height:44px;border:none;background:#f8fafc;font-size:22px;cursor:pointer;color:var(--ink)}.stp button:active{background:#e2e8f0}
+.stp span{min-width:44px;text-align:center;font-size:20px;font-weight:700}
+.addp{display:block;color:var(--blue);font-weight:600;padding:8px 0;cursor:pointer}
+.cashbox{background:#f7fee7;border:1px solid #d9f99d;border-radius:12px;padding:10px;margin-top:8px}
+.cashbox input{margin-top:8px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid #cbd5e1;background:#fff;border-radius:10px;padding:9px 12px;font-size:13px;font-weight:600;cursor:pointer;color:var(--ink)}
+.chip.on{background:#475569;border-color:#475569;color:#fff}.chip.dark.on{background:#3f6212;border-color:#3f6212}
+.billline{background:#f8fafc;border-radius:10px;padding:9px 12px;margin:10px 0;font-size:14px}
+.dbig{width:100%;justify-content:center;padding:13px!important;font-size:16px;font-weight:700;border-radius:12px}
+@media (max-width:760px){.cgrid{display:block}}

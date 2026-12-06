@@ -242,6 +242,9 @@ async function seed(c) {
 
 async function migrate() {
   await pool.query(SCHEMA);
+  await pool.query('ALTER TABLE customers ADD COLUMN IF NOT EXISTS next_date date');
+  await pool.query('ALTER TABLE products ADD COLUMN IF NOT EXISTS home_price int');
+  await pool.query("UPDATE products SET home_price = CASE WHEN litres >= 19 THEN 150 WHEN litres >= 12 THEN 80 END WHERE home_price IS NULL AND unit = 'can'");
   const n = (await q('SELECT count(*)::int n FROM users'))[0].n;
   if (!n) { await tx(seed); console.log('Demo data loaded'); }
   const hc = (await q('SELECT count(*)::int n FROM customers'))[0].n;
@@ -649,6 +652,7 @@ app.get('/api/reports', need('reports'), wrap(async req => {
 const DAY0 = Date.UTC(2026, 0, 1);
 const dayNo = d => Math.round((Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10)) - DAY0) / 864e5);
 function isDue(c, day) {
+  if (c.next_date) return c.next_date <= day;
   if (c.schedule === 'daily') return true;
   if (c.schedule === 'alt') return (dayNo(day) + c.id) % 2 === 0;
   if (c.schedule === 'weekly') return new Date(day + 'T00:00:00Z').getUTCDay() === +c.weekday;
@@ -707,25 +711,30 @@ app.get('/api/customers/:id', need('home', 'route'), wrap(async req => {
   return { ...c, rider, product: product?.name, returnable: product?.returnable, month, from, to, previous: prev, deliveries: dels, payments: pays, bill, paid, closing: prev + bill - paid, balance, empties_held: held, month_qty: dels.reduce((s, d) => s + d.qty, 0), usual_qty: c.qty };
 }));
 app.post('/api/deliveries', need('home', 'route'), wrap(async req => {
-  const b = req.body, c = await custOf(req, +b.customer_id), qty = int(b.qty), day = b.day || today();
-  if (qty <= 0 && !int(b.empties) && !int(b.cash)) throw new Bad('Enter quantity');
-  const pid = +b.product_id || c.product_id;
+  const b = req.body, c = await custOf(req, +b.customer_id), day = b.day || today();
+  let items = Array.isArray(b.items) ? b.items : [{ product_id: b.product_id || c.product_id, qty: b.qty }];
+  items = items.map(i => ({ pid: +i.product_id || c.product_id, qty: int(i.qty) })).filter(i => i.qty > 0);
+  let empties = int(b.empties);
+  if (!items.length && !empties && !int(b.cash)) throw new Bad('Enter bottles, empties or cash');
   return tx(async cx => {
     let id = null;
-    if (qty > 0) {
-      const ps = await productStock(cx);
-      if ((ps[pid] || 0) < qty) throw new Bad(`Not enough stock at the plant (${ps[pid] || 0} left)`);
-      const rate = pid === c.product_id && c.rate ? c.rate : (await cx.query('SELECT price FROM products WHERE id=$1', [pid])).rows[0].price;
-      id = (await cx.query('INSERT INTO deliveries (customer_id,day,product_id,qty,empties,rate,amount,rider_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id', [c.id, day, pid, qty, int(b.empties), rate, rate * qty, req.user.name])).rows[0].id;
-      await cx.query("INSERT INTO stock_moves (day,item_type,item_id,qty,reason,ref,user_name) VALUES ($1,'product',$2,$3,'Home delivery',$4,$5)", [day, pid, -qty, 'HD-' + id, req.user.name]);
-    } else if (int(b.empties)) {
-      id = (await cx.query('INSERT INTO deliveries (customer_id,day,product_id,qty,empties,rate,amount,rider_name) VALUES ($1,$2,$3,0,$4,0,0,$5) RETURNING id', [c.id, day, pid, int(b.empties), req.user.name])).rows[0].id;
+    const ps = await productStock(cx);
+    const prods = Object.fromEntries((await cx.query('SELECT id, name, price, home_price, returnable FROM products')).rows.map(p => [p.id, p]));
+    for (const i of items) {
+      if ((ps[i.pid] || 0) < i.qty) throw new Bad(`Not enough ${prods[i.pid]?.name || 'stock'} at the plant (${ps[i.pid] || 0} left)`);
+      const p = prods[i.pid], rate = i.pid === c.product_id && c.rate ? c.rate : (p.home_price || p.price);
+      const e = p.returnable ? empties : 0; if (e) empties = 0;
+      id = (await cx.query('INSERT INTO deliveries (customer_id,day,product_id,qty,empties,rate,amount,rider_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id', [c.id, day, i.pid, i.qty, e, rate, rate * i.qty, req.user.name])).rows[0].id;
+      await cx.query("INSERT INTO stock_moves (day,item_type,item_id,qty,reason,ref,user_name) VALUES ($1,'product',$2,$3,'Home delivery',$4,$5)", [day, i.pid, -i.qty, 'HD-' + id, req.user.name]);
     }
+    if (empties) id = (await cx.query('INSERT INTO deliveries (customer_id,day,product_id,qty,empties,rate,amount,rider_name) VALUES ($1,$2,$3,0,$4,0,0,$5) RETURNING id', [c.id, day, c.product_id, empties, req.user.name])).rows[0].id;
+    if (b.next_date !== undefined) await cx.query('UPDATE customers SET next_date=$1 WHERE id=$2', [/^\d{4}-\d{2}-\d{2}$/.test(b.next_date || '') ? b.next_date : null, c.id]);
+    const pid = items[0]?.pid || c.product_id;
     if (int(b.cash) > 0) await cx.query('INSERT INTO cust_payments (customer_id,day,amount,method,note,user_name) VALUES ($1,$2,$3,$4,$5,$6)', [c.id, day, int(b.cash), b.method || 'Cash', 'Collected on delivery', req.user.name]);
     const bal = (await custBalances(cx))[c.id] || 0;
     const mq = (await cx.query('SELECT coalesce(sum(qty),0)::int v FROM deliveries WHERE customer_id=$1 AND day>=$2', [c.id, day.slice(0, 8) + '01'])).rows[0].v;
     const held = (await cx.query('SELECT coalesce(sum(d.qty)-sum(d.empties),0)::int v FROM deliveries d JOIN products x ON x.id=d.product_id WHERE customer_id=$1 AND x.returnable', [c.id])).rows[0].v;
-    const pname = (await cx.query('SELECT name FROM products WHERE id=$1', [pid])).rows[0].name;
+    const pname = prods[pid].name;
     return { ok: true, id, balance: bal, month_qty: mq, empties_held: held, product: pname, customer: { name: c.name, phone: c.phone } };
   });
 }));
