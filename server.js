@@ -261,6 +261,13 @@ async function migrate() {
 
 // ---------- app ----------
 const app = express();
+
+// JOBS_ON_DEMAND=true (laptop hosting): background jobs only run while someone is using the app,
+// so the database (Neon) can go to sleep when nobody is. Health checks don't count as use.
+const ON_DEMAND = process.env.JOBS_ON_DEMAND === 'true';
+let lastSeen = Date.now();
+app.use((req, _res, next) => { if (!/^\/(health|api\/ping)\b/.test(req.path)) lastSeen = Date.now(); next(); });
+const inUse = () => !ON_DEMAND || Date.now() - lastSeen < 10 * 60e3;
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '3mb' }));
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: '5m' }));
@@ -1264,7 +1271,7 @@ app.get('/api/ai/summary', need('reports', 'accounts'), wrap(async req => {
       ['Is dafa ko bilkul pichle utne hi dino se compare kiya jata hai.', 'Sirf aap ki apni entries istemal hoti hain: batches, meters, orders, deliveries, payments, returns, purchases, kharche.', 'Agar kisi din meter ka pani logged batches se 6% zyada ho to flag hota hai.', '"Late" = 30 din se payment nahi. "Kam lena" = is hafte pichle hafte se aadhi se kam bottles.', 'Munafa andaza hai: sale − (units × laagat) − kharche. Tankhwah, bijli, kiraya poore mahine par barabar baante jaate hain.']) };
 }));
 let _company = 'The plant'; const ME_COMPANY = () => _company;
-setInterval(async () => { try { _company = (await q("SELECT value FROM settings WHERE key='company'"))[0]?.value || _company; } catch {} }, 60000);
+setInterval(async () => { if (!inUse()) return; try { _company = (await q("SELECT value FROM settings WHERE key='company'"))[0]?.value || _company; } catch {} }, 60000);
 
 // ---------- distributor portal ----------
 app.get('/api/portal', need('portal'), wrap(async req => {
